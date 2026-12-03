@@ -299,6 +299,84 @@ def _check_config() -> list[str]:
     return errors
 
 
+def _media_tool(name: str, candidate: str | None = None) -> dict[str, Any]:
+    """Resolve one FFmpeg executable and verify it without touching media files."""
+    selected = candidate or shutil.which(name)
+    if not selected:
+        return {"path": None, "version": None, "available": False, "usable": False,
+                "error": f"{name} was not found in PATH."}
+    try:
+        executable = str(Path(selected).expanduser().resolve(strict=True))
+        if not Path(executable).is_file():
+            raise OSError("path is not a file")
+        result = subprocess.run([executable, "-version"], check=False, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=10)
+        output = result.stdout or result.stderr
+        first_line = next((line.strip() for line in output.splitlines() if line.strip()), "")
+        if result.returncode != 0 or not first_line:
+            raise OSError(f"version check exited with code {result.returncode}")
+        report: dict[str, Any] = {"path": executable, "version": first_line, "available": True}
+        if name == "ffmpeg":
+            encoders = subprocess.run([executable, "-hide_banner", "-encoders"], check=False,
+                                      capture_output=True, text=True, encoding="utf-8",
+                                      errors="replace", timeout=10)
+            encoder_output = encoders.stdout + encoders.stderr
+            required_encoders = {
+                encoder: encoders.returncode == 0 and encoder in encoder_output
+                for encoder in ("libx264", "libopus")
+            }
+            report["required_encoders"] = required_encoders
+            missing = [encoder for encoder, found in required_encoders.items() if not found]
+            if missing:
+                report["error"] = "FFmpeg is missing required encoders: " + ", ".join(missing)
+        report["usable"] = (report["available"] and
+                            (name != "ffmpeg" or all(report.get("required_encoders", {}).values())))
+        return report
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {"path": None, "version": None, "available": False, "usable": False, "error": str(exc)}
+
+
+def _media_tool_usable(name: str, report: dict[str, Any] | None) -> bool:
+    if not report or not report.get("available"):
+        return False
+    if "usable" in report:
+        return bool(report["usable"])
+    # Keep support for concise mocked/legacy diagnostics while enforcing the
+    # production FFmpeg codec requirement in selector decisions.
+    return name != "ffmpeg" or all(report.get("required_encoders", {}).values())
+
+
+def _media_tools() -> dict[str, dict[str, Any]]:
+    connection = _read_connection()
+    tools: dict[str, dict[str, Any]] = {}
+    for name in ("ffmpeg", "ffprobe"):
+        # Use the same order for diagnostics, installation persistence, and MCP:
+        # valid explicit choice, valid saved choice, then a valid PATH candidate.
+        configured = os.environ.get(name.upper())
+        selected = _media_tool(name, configured) if configured else None
+        if _media_tool_usable(name, selected):
+            tools[name] = selected
+            continue
+        persisted = connection.get(f"{name}_path")
+        saved_tool = _media_tool(name, persisted) if isinstance(persisted, str) else None
+        if _media_tool_usable(name, saved_tool):
+            tools[name] = saved_tool
+            continue
+        path_tool = _media_tool(name, shutil.which(name))
+        if _media_tool_usable(name, path_tool):
+            tools[name] = path_tool
+        else:
+            # Preserve the best available diagnostics when no candidate can
+            # satisfy the complete media tool contract.
+            diagnostics = (selected, saved_tool, path_tool)
+            tools[name] = next((candidate for candidate in diagnostics
+                                if candidate and candidate["available"]), None) or next(
+                                    (candidate for candidate in diagnostics if candidate),
+                                    {"path": None, "version": None, "available": False,
+                                     "usable": False, "error": f"{name} was not found in PATH."})
+    return tools
+
+
 def check() -> dict[str, Any]:
     """Read-only bootstrap diagnostics; does not create dirs or start models."""
     report: dict[str, Any] = {"python": None, "package_source": None, "runtime_installed": False,
@@ -322,6 +400,11 @@ def check() -> dict[str, Any]:
     report["configured"] = not report["errors"]
     report["ready"] = report["configured"] and report["runtime_installed"]
     report["runtime_ready"] = report["ready"]
+    report["media_tools"] = _media_tools()
+    report["preparation_ready"] = (report["ready"] and
+                                   all(report["media_tools"][name]["available"]
+                                       for name in ("ffmpeg", "ffprobe")) and
+                                   all(report["media_tools"]["ffmpeg"].get("required_encoders", {}).values()))
     return report
 
 
@@ -332,6 +415,19 @@ def _run_mcp(python: Path) -> int:
     # Contextual archive selection belongs to each MCP request. Treat the old
     # process-wide root as a migration candidate in --check, never as a default.
     environment.pop("VT_ARCHIVE_ROOT", None)
+    # Apply the exact usable selection exposed by --check. This changes only the
+    # child environment, never the saved system PATH.
+    selected_tools = _media_tools()
+    selected_dirs = []
+    for name, tool in selected_tools.items():
+        if not _media_tool_usable(name, tool):
+            continue
+        environment[name.upper()] = tool["path"]
+        parent = str(Path(tool["path"]).parent)
+        if parent not in selected_dirs:
+            selected_dirs.append(parent)
+    if selected_dirs:
+        environment["PATH"] = os.pathsep.join([*selected_dirs, environment.get("PATH", "")])
     # VT_MODELS_CONFIG remains a plugin-facing alias for model settings.
     if environment.get("VT_MODELS_CONFIG") and not environment.get("VT_CONFIG_FILE"):
         environment["VT_CONFIG_FILE"] = environment["VT_MODELS_CONFIG"]
@@ -399,12 +495,16 @@ def main(argv: list[str] | None = None) -> int:
             python = _install_runtime(_data_root(), source, source_root, key, base_python)
             connection = _read_connection()
             connection["python"] = base_python
+            for name, tool in _media_tools().items():
+                if tool["available"]:
+                    connection[f"{name}_path"] = tool["path"]
             if args.clear_config:
                 connection.pop("config_file", None)
             elif config_file:
                 connection["config_file"] = config_file
             _write_connection(connection)
             print(json.dumps({"ready": True, "python": str(python), "package_source": str(source),
+                              "media_tools": _media_tools(),
                               "config_file": connection.get("config_file")}, ensure_ascii=False))
             return 0
         runtime = _data_root() / "environments" / key
