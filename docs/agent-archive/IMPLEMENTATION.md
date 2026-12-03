@@ -1,0 +1,228 @@
+# Agent meeting archive: implementation contract
+
+Version 0.2 adds [universal archive setup](SETUP.md). Its context-bound selection
+and user registry replace the plugin's former single global archive root. The
+explicit-root CLI and MCP integration described here remain compatible.
+
+## Accepted product
+
+Replace the desktop-first product with a local, agent-operated archive. The first
+client is a Codex plugin (skills and MCP); CLI and archive formats remain usable by
+other clients. Windows and Ubuntu LTS are first-version qualification targets.
+
+Two required journeys:
+
+1. Local audio/video path plus question: identify an existing recording by content;
+   otherwise prepare it, let the agent create a whole-recording navigation summary,
+   publish it to the catalog, and answer using timestamped primary evidence.
+2. A work question: search/filter the archive, ask useful clarifications when broad,
+   read relevant speech, and inspect images on explicit request or after consent to
+   deeper visual investigation when speech does not answer the question.
+
+No OCR, recording/OBS, or desktop UI belongs to the new entry point. Existing user
+archives and original source files are preserved. Legacy code can supply model
+implementations but the shared core must not import FastAPI, Electron or Windows
+APIs. Necessary OS-specific process launch belongs to a lazy platform adapter.
+
+## Recording package and storage interface
+
+The new Python package is `video_transcribe`. The canonical archive contains
+`meetings/<recording-id>/manifest.json`, `transcript.md`, `summary.md`, optional
+`frames.json` and `frames/` for video, and separately removable `media/`.
+Auxiliary transcript JSON is permitted for reliable indexing/recovery; Markdown is
+the single combined agent-facing transcript with timestamps, speakers and text.
+Use relative artifact paths, UTF-8, atomic replacement and a versioned manifest.
+SQLite is a rebuildable catalog, not the authoritative meeting store.
+
+`video_transcribe.archive.RecordingArchive(root)` exposes:
+
+- `import_file(path, title=None) -> dict`: copy/hash safely, deduplicate identical
+  bytes including renamed files, preserve original hash/filename/metadata. Return
+  manifest containing `recording_id`, `source`, `media`, `stages`, `date`, `revision`.
+- `get(recording_id) -> dict`, `directory(recording_id) -> Path`.
+- `write_transcript(recording_id, segments, execution=None) -> dict`: segments have
+  `id`, `start`, `end`, `text`, `speaker`; unknown times/speakers remain unknown.
+- `write_summary(recording_id, text, transcript_revision, coverage_complete=False)
+  -> dict`: revision checked, explicitly complete whole-transcript coverage before
+  marking summary ready; summary becomes stale after transcript changes.
+- `confirm_date(recording_id, date, confirmed, provenance=None) -> dict`: only
+  confirmed ISO calendar days sort as meeting dates. Candidates and rejected or
+  unknown dates remain separate. No import/mtime/Unix ctime substitution.
+- `update(recording_id, **changes) -> dict`, `refresh(recording_id) -> dict`.
+- `delete_media(recording_id) -> dict`: only media inside that package; keep
+  transcript, summary, frames, source identity and date. Reject active jobs.
+- `migrate_legacy(legacy_root) -> dict`: copy existing speech, edits, speakers,
+  frames and media into new packages, preserve confirmed dates; no OCR or ASR rerun,
+  no source mutations. Summaries remain pending where absent.
+
+`video_transcribe.catalog.Catalog(root, embedder=None)` exposes `rebuild()`,
+`search(query, limit=20, offset=0, **filters)` and `list_recordings(...)`.
+Filter on confirmed date range/undated, audio/video, readiness and media presence;
+sort confirmed date ascending/descending with undated separately, stable paging.
+Search title + summary + full timestamped transcript, lexical and local semantic
+retrieval, return recording IDs and evidence ranges; disclose unavailable semantic
+models and coverage/truncation. Do not initialize/download embeddings on import.
+
+## Media interface
+
+`video_transcribe.media` is independent of archive/model/client modules:
+
+- `probe_media(source) -> dict`: kind, duration, dimensions, streams and creation
+  timestamp candidates with provenance (embedded metadata and filesystem birthtime
+  when genuinely available). No Linux ctime interpretation as creation.
+- `extract_frames(source, output_dir, *, sample_seconds=1.0,
+  checkpoint_seconds=30.0, progress=None, cancelled=None) -> dict`: native-resolution
+  JPEGs under `frames/`, atomic `frames.json`, timestamps in seconds relative to the
+  recording, pixel-change selection plus periodic checkpoints, no OCR or image
+  interpretation. Audio produces no frames files. Record coverage and limitations.
+- `compress_media(source, output_dir, *, progress=None, cancelled=None) -> dict`:
+  publish a validated compact audio/video file under `media/`, prioritize small size
+  and intelligible speech, record actual path/profile/duration/size. Never overwrite
+  the caller's source. Preserve time alignment and distinct audio tracks where
+  present. Extract screenshots before compression. Cancellation leaves no ready
+  partial output. Keep the smaller validated copy when re-encoding expands media.
+
+Callbacks receive dictionaries; cancellation callback returning true must stop the
+owned subprocess/decode and raise an explicit cancellation exception.
+
+## Model interface
+
+Preserve Qwen, Parakeet, Whisper, Nemotron and Kontur punctuation. A task interface
+separates model ID, weights/configuration, runtime executable/Python, and compute
+backend/device. Compatible weights swap by config; other model architectures use
+small task adapters. No fake model implementations in production.
+
+`video_transcribe.models.run_stage(stage, source, workdir, options, *,
+input_data=None, progress=None, cancelled=None) -> dict` executes a concrete adapter.
+Stages are `asr`, `diarization`, `punctuation`. ASR returns `segments`, `language`,
+`duration_seconds`, `execution`. Other stages return updated `segments`, retain
+timing/speaker identity and add execution diagnostics. Each execution identifies
+model, requested/effective device/backend and runtime.
+
+GPU is the requested default for all three inference stages. On missing/failed GPU,
+raise a structured failure that requires the agent to obtain user consent before
+resuming that stage on CPU. Existing automatic CPU fallback must not execute in
+this strict path (including Qwen alignment and punctuation). Preparation and media
+operations may use CPU. AMD Windows + Ubuntu LTS are target qualification paths;
+Windows NVIDIA/Intel Arc are future extensions. Availability is not proof of actual
+GPU execution. Report experiments honestly; completion requires real inference.
+
+## Durable orchestration and clients
+
+Persistent SQLite jobs, one owned worker coordinator, atomic claims/checkpoints,
+independent lifetime from MCP/Codex. Submit returns promptly; status/cancel/resume
+and per-stage CPU consent are explicit operations. Completed technical stages are
+reused. Agent summary and user date confirmation are explicit pending states.
+Rebuild catalog after publication, summary/date edits and media deletion.
+
+Expose these capabilities through a headless CLI and MCP tools: import/prepare,
+job status/cancel/resume/CPU approval, catalog/search, bounded transcript ranges,
+actual JPEG frames, summary publication, date confirmation, migration and explicit
+single-recording media deletion. Read-only calls never trigger preparation.
+
+Plugin skills describe work-question discovery, file+question ingestion, whole-call
+summary coverage, primary evidence, date confirmation, visual investigation consent,
+strict GPU consent and handoff after interruption. Package using portable root
+`plugin.json`, `mcp.json`, `skills/`; optional Codex metadata is isolated.
+
+### Integration interfaces
+
+`video_transcribe.jobs.JobManager(root, config=None)` owns `jobs.sqlite3` and a
+cross-process coordinator lock. `submit(recording_id, options=None,
+start_worker=True)` deduplicates active equivalent work, returns promptly and
+launches `python -m video_transcribe.jobs --worker --root <root>`. Other methods:
+`get(job_id)`, `list_jobs()`, `cancel(job_id)`, `resume(job_id)`, and
+`approve_cpu(job_id, stage, approved)` (only valid for the currently waiting stage).
+Persist options, execution diagnostics, errors, per-stage CPU consent, worker
+identity/heartbeat and completed checkpoint paths. Multiple submits never create
+concurrent processing of the same recording. Worker launch is detached using an OS
+adapter; closing the MCP process must leave the technical work running.
+
+`video_transcribe.pipeline.prepare_recording(root, recording_id, options,
+progress=None, cancelled=None)` executes probe/normalization, ASR, diarization,
+punctuation, full-resolution frames (video only), compact media, and catalog
+publication. Reuse valid checkpoints of the same source/config fingerprint.
+Normalize audio onto the original media timeline before model stages. The default
+ASR profile is `parakeet`; role profiles are `nemotron` and `kontur_punctuation`.
+Request GPU by default and pass profile/runtime configuration to model adapters.
+CPU execution requires explicit persisted consent for that particular stage.
+GPU unavailability produces `awaiting_cpu_approval`; missing weights/runtime is an
+actionable failure, not a reason to run another model or silently choose CPU.
+Completion of technical work reports `awaiting_summary`. Date may remain unknown.
+Publishing a revision-checked complete agent summary makes the package ready.
+
+`video_transcribe.config` resolves an explicit `--root` or `VT_ARCHIVE_ROOT`, then
+the user's platform data directory (LOCALAPPDATA or XDG_DATA_HOME/home fallback).
+Model/cache directories are explicit writable state directories, never installed
+site-packages. Trusted JSON configuration supplies per-role runtime/model/backend
+overrides. With no explicit configuration, `settings.json` beside the archive is
+loaded automatically. Detached jobs freeze their settings and do not reopen a
+changed configuration file. Core configuration import loads no ML/UI modules.
+
+`video_transcribe.cli` provides JSON-output commands for prepare, jobs/status,
+cancel/resume/approve-cpu, list/search, read-transcript, frames, summary, date,
+migrate, delete-media, doctor and setup-models. `setup-models --check` only reports
+readiness; setup-models submits a durable setup job. `python -m video_transcribe`
+is equivalent.
+Commands work from arbitrary working directories and require no Electron/FastAPI.
+
+`video_transcribe.mcp` is a FastMCP STDIO server using the same capabilities.
+Mutation tools are prepare_recording, cancel_job, resume_job, approve_cpu_fallback,
+publish_summary, confirm_recording_date, migrate_archive, delete_recording_media
+and prepare_models (explicit durable model setup).
+Read tools are archive_status, list_recordings, search_recordings, job_status,
+read_transcript, get_frames and model_setup_status. Read-only calls never enqueue
+work. Transcript
+pages include revision, total/next_offset/complete and bounded evidence ranges.
+Image responses contain actual JPEG ImageContent and metadata; safe native-pixel
+crop is supported. Single-recording media deletion additionally requires an
+explicit confirmation argument. Worker/model diagnostics go to stderr; STDIO
+protocol output stays clean. Summary/date mutations refresh catalog visibility.
+
+The portable plugin bundles workflow skills plus an OS-neutral Python launcher.
+Its bootstrap prepares an isolated writable venv/wheel installation or reports
+precisely what is missing, and starts the installed MCP module. The package uses
+root plugin.json/mcp.json/skills and a repo marketplace for local discovery. Model
+downloads/preparation are explicit setup actions; they are never triggered by read
+tools. CLI and MCP share this implementation rather than duplicating behavior.
+
+Run the launcher's explicit `--install` before connecting the plugin for the
+first time. Installing dependencies can exceed Codex's MCP handshake timeout;
+normal STDIO startup must use an already installed runtime or fail promptly with
+the exact setup command. Do not invent timeout fields outside the portable MCP
+schema. Building also stages the wheel inside the local marketplace plugin so
+its installed cache is self-contained outside the source checkout.
+
+`--install --config <settings.json>` validates and saves the absolute configuration
+path plus selected interpreter in the launcher's user-data connection file. An
+explicit environment configuration overrides the saved path. This avoids reliance
+on the client forwarding shell variables. Inference subprocesses resolve only
+project namespaces from the installed package; their third-party dependencies
+come from their selected runtime, not the bootstrap environment's site-packages.
+
+## Acceptance evidence
+
+Qualification update (2026-12-02): the user has no Linux GPU host available and
+explicitly deferred actual Linux GPU qualification until later. Keep portable
+implementation and Ubuntu CPU CI coverage in the current scope; report Linux GPU
+as unqualified, not as a blocker to the current delivery. Windows AMD inference
+still requires real evidence.
+
+- Renamed-source dedup, portable copied package and catalog rebuild.
+- Combined Markdown transcript, native frames and timestamps; audio has no frames.
+- Summary completeness/revision enforcement; confirmed/unknown date flow.
+- Search filters/paging, rare transcript detail absent from summary, semantic
+  paraphrase, no answer, clarification and explicitly approved image investigation.
+- Independent worker survives MCP parent exit; restart reuses finished stages;
+  cancellation stops owned work; CPU fallback waits for explicit consent.
+- Legacy migration preserves source bytes/edits and leaves old archive untouched.
+- Real local media, model and MCP runs; Windows + Ubuntu checks; actual AMD GPU
+  inference for each relevant model stage, not provider-presence assertions.
+- Installable plugin and wheel; commands work outside repository working directory.
+
+## Work ownership
+
+Parent defines interfaces, diagnoses failures, reviews diffs and runs acceptance.
+All code changes are delegated to Luna agents with explicit scopes and criteria.
+Archive/catalog, media and model-adapter slices have disjoint file ownership.
+Orchestration/client/package work starts after the corresponding interfaces exist.

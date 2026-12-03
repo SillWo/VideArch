@@ -4,3 +4,32 @@ __pycache__/
 .runtime/
 archive/
 archives/
+# Generated package/build outputs
+build/
+dist/
+*.egg-info/
+.agents/plugins/videarch/artifacts/*.whl
+# Local archive data, settings, and media
+/.video-transcribe/
+/.videarch/
+/models/
+/cache/
+/meeting-archive/
+/recordings/
+/connection.json
+/model-settings.json
+.env
+.env.*
+*.wav
+*.mp3
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.m4a
+*.flac
+*.ogg
+*.whl
+*.zip
+/settings.json
+/models.json

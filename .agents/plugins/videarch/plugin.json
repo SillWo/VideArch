@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "videarch",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Search and prepare a local meeting archive, then answer with timestamped recording evidence.",
   "author": {
     "name": "SillWo"

@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=75,<81", "wheel>=0.45,<1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-transcribe-agent"
+version = "0.3.1"
+description = "Local, agent-operated audio and video meeting archive"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "mcp>=1.9,<2",
+  "Pillow>=12.1,<13",
+  "av>=14,<19",
+  "numpy>=2,<3",
+  "tokenizers>=0.23,<1",
+  "huggingface-hub>=0.16.4,<3",
+  "tqdm>=4.42.1,<5",
+  "onnxruntime>=1.24,<2",
+  "psutil>=6,<8",
+]
+
+[project.optional-dependencies]
+qwen = ["transcribe-cpp==0.4.1", "transcribe-cpp-native==0.4.1"]
+parakeet = ["onnx-asr==0.12.0"]
+whisper = ["faster-whisper>=1.1.1,<2"]
+nemotron = []
+kontur-punctuation = []
+punctuation-export = ["torch>=2.15,<3", "onnx>=1.20,<2", "transformers>=5.22,<6", "safetensors>=0.8,<1"]
+test = ["pytest>=8.3,<9", "jsonschema>=4.22,<5", "build>=1.2,<2"]
+
+[project.scripts]
+video-transcribe = "video_transcribe.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["video_transcribe*", "services*", "utils*"]
+namespaces = true
+
+[tool.setuptools.data-files]
+"share/video-transcribe" = [
+  "requirements-asr-aligner-cuda.txt",
+  "requirements-asr-aligner.txt",
+  "requirements-asr-native-cuda.txt",
+  "requirements-asr-native.txt",
+  "requirements-asr-parakeet-cuda.txt",
+  "requirements-asr-parakeet-directml.txt",
+  "requirements-asr-parakeet.txt",
+  "requirements-postprocess.txt",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
