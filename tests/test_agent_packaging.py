@@ -80,7 +80,7 @@ def test_project_metadata_declares_portable_minimal_runtime() -> None:
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = metadata["project"]
     assert project["name"] == "video-transcribe-agent"
-    assert project["version"] == "0.3.2"
+    assert project["version"] == "0.4.0"
     assert project["requires-python"] == ">=3.12"
     assert project["scripts"]["video-transcribe"] == "video_transcribe.cli:main"
     dependencies = "\n".join(project["dependencies"]).lower()
@@ -93,7 +93,7 @@ def test_project_metadata_declares_portable_minimal_runtime() -> None:
 def test_plugin_manifests_match_official_schemas_and_marketplace_paths() -> None:
     manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     mcp = json.loads((PLUGIN / "mcp.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "0.3.2"
+    assert manifest["version"] == "0.4.0"
     _validate_official(manifest, SCHEMA_PLUGIN)
     _validate_official(mcp, SCHEMA_MCP)
     server = mcp["mcpServers"]["video-transcribe"]
@@ -129,6 +129,8 @@ def test_plugin_build_is_a_complete_root_installable_zip(tmp_path: Path) -> None
             wheel_files = set(wheel.namelist())
         assert "video_transcribe/archive.py" in wheel_files
         assert "video_transcribe/media.py" in wheel_files
+        assert "video_transcribe/preparation.py" in wheel_files
+        assert "video_transcribe/inspection.py" in wheel_files
         assert "services/asr_engine.py" in wheel_files
         assert any(name.startswith("utils/") and name.endswith(".py") for name in wheel_files)
         requirements = {name.rsplit("/", 1)[-1] for name in wheel_files
@@ -520,7 +522,7 @@ def test_version_and_native_installers_are_packaged() -> None:
 
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     plugin = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == plugin["version"] == "0.3.2"
+    assert metadata["project"]["version"] == plugin["version"] == "0.4.0"
     native_files = {"install.ps1", "install.sh"}
     assert native_files.issubset({path.name for path in PLUGIN.iterdir() if path.is_file()})
     # The plugin builder copies the complete plugin tree into its ZIP package.
@@ -610,7 +612,11 @@ def test_extracted_plugin_bootstraps_sdk_and_serves_read_only_archive(tmp_path: 
     RecordingArchive(archive_b)
     source = tmp_path / "sample.wav"
     source.write_bytes(b"not decoded because this exercises a read-only archive call")
-    manifest = RecordingArchive(archive_root).import_file(source, title="Bootstrap smoke archive")
+    archive = RecordingArchive(archive_root)
+    manifest = archive.import_file(source, title="Bootstrap smoke archive")
+    archive.write_transcript(manifest["recording_id"], [
+        {"id": 1, "start": 0.0, "end": 1.0, "text": "Retained speech is readable without models.", "speaker": None},
+    ])
 
     bootstrap_data = Path(tempfile.mkdtemp(prefix="vtp-"))
     environment = os.environ.copy()
@@ -643,9 +649,14 @@ def test_extracted_plugin_bootstraps_sdk_and_serves_read_only_archive(tmp_path: 
                 tools = await session.list_tools()
                 names = {tool.name for tool in tools.tools}
                 assert {"archive_setup_status", "configure_archive", "relocate_archive",
-                        "prepare_recording", "list_recordings", "read_transcript", "search_recordings"}.issubset(names)
+                        "inspect_media_files", "prepare_media_files", "read_prepared_transcript",
+                        "prepare_recording", "delete_recording", "list_recordings", "read_transcript",
+                        "search_recordings"}.issubset(names)
                 prepare_tool = next(tool for tool in tools.tools if tool.name == "prepare_recording")
-                assert {"path", "recording_id", "options", "archive_root"}.issubset(prepare_tool.inputSchema["properties"])
+                assert {"path", "paths", "recording_id", "options", "archive_root"}.issubset(prepare_tool.inputSchema["properties"])
+                delete_tool = next(tool for tool in tools.tools if tool.name == "delete_recording")
+                assert {"recording_id", "confirmed", "replacement_recording_id", "archive_root"}.issubset(
+                    delete_tool.inputSchema["properties"])
                 context = {"kind": "explicit", "archive_root": str(archive_root)}
                 before = await session.call_tool("archive_setup_status", {"context": context})
                 assert json.loads(before.content[0].text)["status"] in {"needs_setup", "needs_selection"}
@@ -659,6 +670,11 @@ def test_extracted_plugin_bootstraps_sdk_and_serves_read_only_archive(tmp_path: 
                     "archive_root": str(archive_root), "limit": 20, "sort": "desc",
                 })
                 assert manifest["recording_id"] in listing.content[0].text
+                transcript = await session.call_tool("read_transcript", {
+                    "recording_id": manifest["recording_id"], "archive_root": str(archive_root),
+                    "limit": 20,
+                })
+                assert "Retained speech is readable without models." in transcript.content[0].text
                 status = await session.call_tool("archive_status", {"archive_root": str(archive_root)})
                 assert json.loads(status.content[0].text)["root"] == str(archive_root)
 

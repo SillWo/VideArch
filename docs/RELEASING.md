@@ -5,8 +5,9 @@
 ## Подготовка
 
 1. Измените версию согласованно в `pyproject.toml` и `.agents/plugins/videarch/plugin.json`, обновите ожидаемые версии в тестах упаковки.
-2. Выполните `python -m pytest -q -rs`. Проверка Windows/Ubuntu в CI должна пройти до публикации.
-3. Соберите релиз одной командой:
+2. Для 0.4.0 включите в пакет новые Python-модули и MCP-интерфейсы multipart preparation; staged preparation остаётся вне каталога, а существующие `video_transcribe` и `video-transcribe-agent` имена сохраняются.
+3. Выполните `python -m pytest -q -rs`. Проверка Windows/Ubuntu в CI должна пройти до публикации.
+4. Соберите релиз одной командой:
 
 ```bash
 python scripts/build_release.py --output-dir dist

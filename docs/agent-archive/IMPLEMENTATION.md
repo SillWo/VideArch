@@ -1,8 +1,9 @@
 # Agent meeting archive: implementation contract
 
-Version 0.2 adds [universal archive setup](SETUP.md). Its context-bound selection
-and user registry replace the plugin's former single global archive root. The
-explicit-root CLI and MCP integration described here remain compatible.
+Version 0.4 adds multipart recordings and private media preparation. It preserves
+the [universal archive setup](SETUP.md) introduced in 0.2: context-bound selection
+and a user registry replace the plugin's former single global archive root. The
+explicit-root CLI and MCP integration remain compatible.
 
 ## Accepted product
 
@@ -39,6 +40,12 @@ SQLite is a rebuildable catalog, not the authoritative meeting store.
 - `import_file(path, title=None) -> dict`: copy/hash safely, deduplicate identical
   bytes including renamed files, preserve original hash/filename/metadata. Return
   manifest containing `recording_id`, `source`, `media`, `stages`, `date`, `revision`.
+- `import_files(paths, title=None) -> dict`: import at least two distinct files as
+  an ordered schema-2 composite. Reject duplicate content within one group. Store
+  each part as its own schema-1 recording under that composite's
+  `meetings/<composite-id>/parts/meetings/<part-id>` directory; its manifest lists
+  ordered `{part_id, directory}` references. Each composite owns independent copies
+  of all required part artifacts, so deleting old records cannot affect it.
 - `get(recording_id) -> dict`, `directory(recording_id) -> Path`.
 - `write_transcript(recording_id, segments, execution=None) -> dict`: segments have
   `id`, `start`, `end`, `text`, `speaker`; unknown times/speakers remain unknown.
@@ -67,9 +74,13 @@ models and coverage/truncation. Do not initialize/download embeddings on import.
 
 `video_transcribe.media` is independent of archive/model/client modules:
 
-- `probe_media(source) -> dict`: kind, duration, dimensions, streams and creation
-  timestamp candidates with provenance (embedded metadata and filesystem birthtime
-  when genuinely available). No Linux ctime interpretation as creation.
+- `probe_media(source) -> dict`: kind, duration, dimensions, streams and timestamp
+  candidates with provenance, raw metadata value and timezone-known status. It may
+  report embedded creation metadata and platform birthtime for the existing date
+  confirmation flow; it never treats Linux ctime as creation time. Media grouping
+  uses embedded metadata only: filesystem modification time, birthtime and copy
+  time are not grouping evidence. Conflicting or timezone-less embedded times are
+  unknown for grouping.
 - `extract_frames(source, output_dir, *, sample_seconds=1.0,
   checkpoint_seconds=30.0, progress=None, cancelled=None) -> dict`: native-resolution
   JPEGs under `frames/`, atomic `frames.json`, timestamps in seconds relative to the
@@ -120,6 +131,36 @@ job status/cancel/resume/CPU approval, catalog/search, bounded transcript ranges
 actual JPEG frames, summary publication, date confirmation, migration and explicit
 single-recording media deletion. Read-only calls never trigger preparation.
 
+For multipart ingestion, `inspect_media_files(paths)` is read-only and never
+creates catalog entries. Group only whole files whose embedded metadata supports
+an ordered gap from 0 to 60 seconds, or files known to continue one specific
+conversation; a shared topic or participant set is insufficient. Ambiguous order
+requires the user's choice. `prepare_media_files(paths, options)` stages uncertain
+files outside the catalog; `read_prepared_transcript(preparation_id, part_id, ...)`
+reads bounded staged speech. Semantic group decisions use full page coverage and
+context from each candidate part.
+
+`prepare_recording(path=..., recording_id=..., paths=..., options=...)` accepts
+exactly one of `path`, `recording_id`, or an ordered `paths` list. An explicitly
+ordered user group of two or more files goes directly to `paths`; inferred groups
+are confirmed once before publication. A repeated call reuses compatible hashes,
+options, stages and active jobs. If it reports an active compatible preparation,
+wait for that job and retry the same chosen path or paths. A composite whose part
+or summary work is incomplete remains pending until every part and the complete
+composite summary are ready. Do not start duplicate active preparation or append
+new parts to an existing composite.
+
+Private staging lives at `<archive>/.preparations/<preparation-id>/archive` and
+is outside the catalog. Final preparation reuses staged work and publishes schema-2
+composites with ordered part IDs and `parts/meetings/<uuid>` directories. Each part
+owns its transcript, media, frames, and processing state. The composite summary
+covers every part. Its timeline concatenates complete part durations in order,
+without added gaps or overlap trimming; speaker identity remains local to each
+part. Evidence identifies both part-local and composite times and the exact media.
+Changed membership or order creates a new composite rather than appending parts to
+an existing one. Summary and date edits continue through their revision-checked
+workflows.
+
 Plugin skills describe work-question discovery, file+question ingestion, whole-call
 summary coverage, primary evidence, date confirmation, visual investigation consent,
 strict GPU consent and handoff after interruption. Package using portable root
@@ -161,23 +202,33 @@ changed configuration file. Core configuration import loads no ML/UI modules.
 
 `video_transcribe.cli` provides JSON-output commands for prepare, jobs/status,
 cancel/resume/approve-cpu, list/search, read-transcript, frames, summary, date,
-migrate, delete-media, doctor and setup-models. `setup-models --check` only reports
+migrate, delete-media, inspect-media-files, prepare-media-files,
+read-prepared-transcript, delete-recording, doctor and setup-models. `prepare
+--paths <path>...` prepares one ordered composite; the inspection and staged-read
+commands do not publish catalog entries. `setup-models --check` only reports
 readiness; setup-models submits a durable setup job. `python -m video_transcribe`
 is equivalent.
 Commands work from arbitrary working directories and require no Electron/FastAPI.
 
 `video_transcribe.mcp` is a FastMCP STDIO server using the same capabilities.
 Mutation tools are prepare_recording, cancel_job, resume_job, approve_cpu_fallback,
-publish_summary, confirm_recording_date, migrate_archive, delete_recording_media
-and prepare_models (explicit durable model setup).
+publish_summary, confirm_recording_date, migrate_archive, delete_recording,
+delete_recording_media and prepare_models (explicit durable model setup).
 Read tools are archive_status, list_recordings, search_recordings, job_status,
-read_transcript, get_frames and model_setup_status. Read-only calls never enqueue
-work. Transcript
+read_transcript, get_frames, model_setup_status, inspect_media_files and
+read_prepared_transcript. `prepare_media_files` is a durable staging mutation.
+Read-only calls never enqueue work. Transcript
 pages include revision, total/next_offset/complete and bounded evidence ranges.
 Image responses contain actual JPEG ImageContent and metadata; safe native-pixel
 crop is supported. Single-recording media deletion additionally requires an
 explicit confirmation argument. Worker/model diagnostics go to stderr; STDIO
 protocol output stays clean. Summary/date mutations refresh catalog visibility.
+
+`delete_recording(recording_id, confirmed, replacement_recording_id=None)` removes
+only an archive record. Replacement deletion requires an explicit prior user choice
+and a ready schema-2 replacement with every part and its summary complete. Delete
+selected old records only after replacement readiness; active work blocks deletion.
+Never delete or modify caller-owned source files.
 
 The portable plugin bundles workflow skills plus an OS-neutral Python launcher.
 Its bootstrap prepares an isolated writable venv/wheel installation or reports

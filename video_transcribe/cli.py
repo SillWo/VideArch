@@ -12,6 +12,8 @@ from .archive import RecordingArchive, _read, transcript_is_ready
 from .catalog import Catalog
 from .config import resolve_config
 from .jobs import JobManager
+from .preparation import (find_active_preparation, inspect_media_files, prepare_media_files,
+                          read_prepared_transcript, reuse_staged_part)
 
 
 def _catalog(config):
@@ -30,7 +32,7 @@ def _parser():
     parser.add_argument("--root", help="Archive root; defaults to VT_ARCHIVE_ROOT or the user data directory")
     parser.add_argument("--config", dest="config_file", help="Trusted JSON configuration file")
     subs = parser.add_subparsers(dest="command", required=True)
-    p=subs.add_parser("prepare"); p.add_argument("source", help="Recording ID or local source path"); p.add_argument("--title"); p.add_argument("--profile",choices=("parakeet","qwen","whisper","nemotron","kontur_punctuation")); p.add_argument("--options-json",help="JSON object of preparation options"); p.add_argument("--reprocess",action="store_true",help="Explicitly rerun technical preparation for a retained transcript"); p.add_argument("--no-worker",action="store_true")
+    p=subs.add_parser("prepare"); p.add_argument("source", nargs="?", help="Recording ID or local source path"); p.add_argument("--paths",nargs="+",help="Two or more paths to import as one ordered composite recording"); p.add_argument("--title"); p.add_argument("--profile",choices=("parakeet","qwen","whisper","nemotron","kontur_punctuation")); p.add_argument("--options-json",help="JSON object of preparation options"); p.add_argument("--reprocess",action="store_true",help="Explicitly rerun technical preparation for a retained transcript"); p.add_argument("--no-worker",action="store_true")
     p=subs.add_parser("setup-models"); p.add_argument("--check",action="store_true",help="Show a read-only setup plan"); p.add_argument("--profiles",nargs="+"); p.add_argument("--backend")
     p=subs.add_parser("jobs"); p.add_argument("--limit",type=int,default=50)
     p=subs.add_parser("status"); p.add_argument("job_id")
@@ -45,6 +47,10 @@ def _parser():
     p=subs.add_parser("date"); p.add_argument("recording_id"); p.add_argument("date",nargs="?"); p.add_argument("--confirmed",action="store_true"); p.add_argument("--clear",action="store_true",help="Explicitly clear the confirmed meeting date and mark it undated")
     p=subs.add_parser("migrate"); p.add_argument("legacy_root")
     p=subs.add_parser("delete-media"); p.add_argument("recording_id"); p.add_argument("--confirm",action="store_true",required=True)
+    p=subs.add_parser("inspect-media-files"); p.add_argument("paths",nargs="+")
+    p=subs.add_parser("prepare-media-files"); p.add_argument("paths",nargs="+"); p.add_argument("--options-json")
+    p=subs.add_parser("read-prepared-transcript"); p.add_argument("preparation_id"); p.add_argument("--part-id"); p.add_argument("--start",type=float); p.add_argument("--end",type=float); p.add_argument("--limit",type=int,default=100); p.add_argument("--offset",type=int,default=0)
+    p=subs.add_parser("delete-recording"); p.add_argument("recording_id"); p.add_argument("--confirm",action="store_true",required=True); p.add_argument("--replacement-recording-id")
     subs.add_parser("doctor")
     return parser
 
@@ -92,7 +98,8 @@ def _frames(archive, recording_id, start=0, end=None, limit=8, offset=0, crop=No
                 box=(crop[0],crop[1],crop[0]+crop[2],crop[1]+crop[3])
                 if box[2]>image.width or box[3]>image.height: raise ValueError("crop exceeds frame dimensions")
                 result=image.crop(box); out=BytesIO(); result.save(out,format="JPEG"); data=out.getvalue()
-        images.append({"metadata":{k:item.get(k) for k in ("id","start","end","width","height","reason")},"jpeg":data})
+        metadata={key:value for key,value in item.items() if key != "path"}
+        images.append({"metadata":metadata,"jpeg":data})
     next_offset=offset+len(page)
     return {"recording_id":recording_id,"items":[x["metadata"] for x in images],"total":total,"total_frames":total_before,
             "next_offset":next_offset if next_offset<total else None,"complete":next_offset>=total,"images":images}
@@ -100,11 +107,22 @@ def _frames(archive, recording_id, start=0, end=None, limit=8, offset=0, crop=No
 
 def dispatch(args):
     config=resolve_config(args.root,args.config_file)
+    if args.command=="inspect-media-files":
+        return inspect_media_files(config,args.paths)
+    if args.command=="read-prepared-transcript":
+        return read_prepared_transcript(config,args.preparation_id,args.part_id,args.start,args.end,args.limit,args.offset)
     archive=RecordingArchive(config.root); catalog=_catalog(config); jobs=JobManager(config.root,config)
     cmd=args.command
     if cmd=="prepare":
-        try: archive.get(args.source); rid=args.source
-        except (ValueError,KeyError): rid=archive.import_file(Path(args.source),args.title)["recording_id"]
+        if args.paths is not None:
+            if args.source is not None or len(args.paths)<2: raise ValueError("Use --paths with at least two files and no source argument")
+            manifest=archive.import_files(args.paths,args.title)
+            rid=manifest["recording_id"]
+        else:
+            if args.source is None: raise ValueError("Provide source or --paths")
+            try: archive.get(args.source); rid=args.source
+            except (ValueError,KeyError):
+                manifest=archive.import_file(Path(args.source),args.title); rid=manifest["recording_id"]
         options=json.loads(args.options_json) if args.options_json else {}
         if not isinstance(options,dict): raise ValueError("--options-json must contain a JSON object")
         if args.profile:
@@ -112,6 +130,16 @@ def dispatch(args):
             options.setdefault("roles",{}).setdefault(role,{})["profile"]=args.profile
         if args.reprocess: options["reprocess"]=True
         manifest=archive.get(rid)
+        source_hashes=([item.get("sha256") for item in manifest.get("source",{}).get("parts",[])]
+                       if args.paths is not None else [manifest.get("source",{}).get("sha256")])
+        active=find_active_preparation(config,source_hashes,options,jobs=jobs)
+        if active:
+            return {"recording_id":rid,"manifest":manifest,"job":active["job"],
+                    "preparation_id":active["preparation_id"],"publication_pending":True,
+                    "next_actions":["status","prepare"]}
+        if args.paths is None:
+            reuse_staged_part(config.root, manifest.get("source", {}).get("sha256"), archive, rid, options)
+            manifest=archive.get(rid)
         if transcript_is_ready(manifest) and not options.get("reprocess"):
             if options: raise ValueError("A retained transcript is already available; pass --reprocess to rerun technical stages.")
             existing=next((item for item in jobs.list_jobs() if item["recording_id"]==rid and item["state"] in {"queued","running","awaiting_cpu_approval","failed","cancelled","awaiting_summary"}),None)
@@ -154,6 +182,13 @@ def dispatch(args):
     if cmd=="delete-media":
         if not args.confirm: raise ValueError("Explicit --confirm is required to delete recording media")
         result=archive.delete_media(args.recording_id); catalog.rebuild(semantic=False); return result
+    if cmd=="prepare-media-files":
+        options=json.loads(args.options_json) if args.options_json else {}
+        if not isinstance(options,dict): raise ValueError("--options-json must contain a JSON object")
+        return prepare_media_files(config,args.paths,options)
+    if cmd=="delete-recording":
+        result=archive.delete_recording(args.recording_id,confirmed=args.confirm,replacement_recording_id=args.replacement_recording_id)
+        catalog.rebuild(semantic=False); return result
     if cmd=="doctor":
         return {"root":str(config.root),"root_writable":os_access(config.root),"model_dir":str(config.model_dir),"model_dir_writable":os_access(config.model_dir),"cache_dir":str(config.cache_dir),"cache_dir_writable":os_access(config.cache_dir),"profiles":__import__("video_transcribe.models",fromlist=["list_profiles"]).list_profiles(config.values.get("model_config"))}
     raise ValueError(f"Unsupported command {cmd}")

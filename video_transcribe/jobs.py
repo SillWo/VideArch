@@ -137,6 +137,27 @@ class JobManager:
         finally:
             db.close()
 
+    @contextlib.contextmanager
+    def _recording_submission_guard(self, recording_id):
+        value = str(recording_id)
+        try:
+            parsed = uuid.UUID(value)
+        except (ValueError, AttributeError, TypeError):
+            yield
+            return
+        if str(parsed) != value:
+            yield
+            return
+        from .archive import _lock
+        with _lock(self.root):
+            tombstone = self.root / ".deletions" / f"{value}.json"
+            manifest = self.root / "meetings" / value / "manifest.json"
+            if tombstone.exists():
+                raise RuntimeError(f"Recording deletion is in progress for {value}")
+            if not manifest.is_file():
+                raise KeyError(f"Recording package no longer exists: {value}")
+            yield
+
     def _reclaim_dead(self):
         with self._db() as db:
             rows = db.execute("SELECT job_id,pid,pid_created FROM jobs WHERE state='running'").fetchall()
@@ -158,19 +179,20 @@ class JobManager:
         encoded = _json(options)
         import hashlib
         options_hash = hashlib.sha256(encoded.encode()).hexdigest()
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            candidates = db.execute("SELECT * FROM jobs WHERE recording_id=? AND state IN ('queued','running','awaiting_cpu_approval','awaiting_summary') ORDER BY created_at DESC", (recording_id,)).fetchall()
-            existing = next((row for row in candidates if row["options_hash"]==options_hash), None)
-            if existing:
-                job_id = existing["job_id"]
-            elif any(row["state"] in {"running","awaiting_cpu_approval"} for row in candidates):
-                raise RuntimeError("Another job for this recording is running or waiting for CPU consent.")
-            else:
-                job_id = str(uuid.uuid4())
-                now = _now()
-                db.execute("INSERT INTO jobs(job_id,recording_id,state,options,options_hash,created_at,updated_at,heartbeat) VALUES(?,?,?,?,?,?,?,?)",
-                           (job_id, recording_id, "queued", encoded, options_hash, now, now, now))
+        with self._recording_submission_guard(recording_id):
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                candidates = db.execute("SELECT * FROM jobs WHERE recording_id=? AND state IN ('queued','running','awaiting_cpu_approval','awaiting_summary') ORDER BY created_at DESC", (recording_id,)).fetchall()
+                existing = next((row for row in candidates if row["options_hash"]==options_hash), None)
+                if existing:
+                    job_id = existing["job_id"]
+                elif any(row["state"] in {"running","awaiting_cpu_approval"} for row in candidates):
+                    raise RuntimeError("Another job for this recording is running or waiting for CPU consent.")
+                else:
+                    job_id = str(uuid.uuid4())
+                    now = _now()
+                    db.execute("INSERT INTO jobs(job_id,recording_id,state,options,options_hash,created_at,updated_at,heartbeat) VALUES(?,?,?,?,?,?,?,?)",
+                               (job_id, recording_id, "queued", encoded, options_hash, now, now, now))
         if start_worker:
             try: self._ensure_worker()
             except RuntimeError:
@@ -250,11 +272,16 @@ class JobManager:
 
     def resume(self, job_id):
         with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT state FROM jobs WHERE job_id=?", (str(job_id),)).fetchone()
-            if not row: raise KeyError(job_id)
-            if row["state"] not in {"failed","cancelled"}: raise ValueError("Only failed or cancelled jobs can be resumed")
-            db.execute("UPDATE jobs SET state='queued',cancel_requested=0,error=NULL,updated_at=? WHERE job_id=?", (_now(),job_id))
+            selected = db.execute("SELECT recording_id FROM jobs WHERE job_id=?", (str(job_id),)).fetchone()
+        if not selected:
+            raise KeyError(job_id)
+        with self._recording_submission_guard(selected["recording_id"]):
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT state FROM jobs WHERE job_id=?", (str(job_id),)).fetchone()
+                if not row: raise KeyError(job_id)
+                if row["state"] not in {"failed","cancelled"}: raise ValueError("Only failed or cancelled jobs can be resumed")
+                db.execute("UPDATE jobs SET state='queued',cancel_requested=0,error=NULL,updated_at=? WHERE job_id=?", (_now(),job_id))
         self._ensure_worker()
         return self.get(job_id)
 
@@ -381,7 +408,7 @@ def _run_job(manager: JobManager, job_id):
     runtime_config=options.get("_runtime_config") or stored
     archive=None
     try:
-        if options.get("kind")!="model_setup":
+        if options.get("kind") not in {"model_setup", "media_preparation"}:
             from .archive import RecordingArchive
             archive=RecordingArchive(manager.root); manifest=archive.get(row["recording_id"])
             stages=dict(manifest.get("stages",{})); stages["job"]={"status":"active","job_id":job_id}
@@ -397,6 +424,23 @@ def _run_job(manager: JobManager, job_id):
             with manager._db() as db:
                 db.execute("UPDATE jobs SET state=?,stage='complete',result=?,execution=?,error=?,heartbeat=?,updated_at=?,pid=NULL,pid_created=NULL WHERE job_id=?",
                            (state,_json(result),_json(result.get("roles",{})),_json(error) if error else None,_now(),_now(),job_id))
+            return
+        if options.get("kind") == "media_preparation":
+            from .pipeline import prepare_recording
+            pipeline_options = dict(options.get("pipeline_options") or {})
+            pipeline_options["cpu_approved_stages"] = approved
+            pipeline_options["_preparation_cache_root"] = str(manager.root)
+            if runtime_config:
+                pipeline_options["_runtime_config"] = runtime_config
+            result = prepare_recording(options["staging_root"], options["recording_id"],
+                                       pipeline_options, progress, cancel_check)
+            result["preparation_id"] = options["preparation_id"]
+            result["status"] = "completed" if result.get("status") == "awaiting_summary" else result.get("status")
+            _record_prepared_cache(manager.root, options, result)
+            with manager._db() as db:
+                db.execute("UPDATE jobs SET state='completed',stage='complete',result=?,execution=?,heartbeat=?,updated_at=?,pid=NULL,pid_created=NULL,error=NULL WHERE job_id=?",
+                           (_json(result),_json(result.get("execution",{})),_now(),_now(),job_id))
+            _update_preparation_state(manager.root, options["preparation_id"], "completed", job_id)
             return
         test_adapter=stored.get("test_worker_adapter")
         if test_adapter:
@@ -425,6 +469,8 @@ def _run_job(manager: JobManager, job_id):
         with manager._db() as db:
             db.execute("UPDATE jobs SET state=?,stage=?,error=?,heartbeat=?,updated_at=?,pid=NULL,pid_created=NULL WHERE job_id=?",
                        (state,stage,_json(err),_now(),_now(),job_id))
+        if options.get("kind") == "media_preparation":
+            _update_preparation_state(manager.root, options.get("preparation_id"), state, job_id, err)
         if archive and state == "awaiting_cpu_approval":
             _update_manifest_job(manager.root,row["recording_id"],job_id,state,err)
         elif archive:
@@ -434,6 +480,43 @@ def _run_job(manager: JobManager, job_id):
                     stages[name]={"status":"cancelled" if state=="cancelled" else "failed","error":err}
             stages["job"]={"status":state,"job_id":job_id,"error":err}
             archive.update(row["recording_id"],stages=stages)
+
+
+def _update_preparation_state(root, preparation_id, state, job_id, error=None):
+    if not preparation_id:
+        return
+    from .archive import _atomic, _read
+    path = Path(root) / ".preparations" / str(preparation_id) / "preparation.json"
+    value = _read(path, {})
+    if value.get("preparation_id") != preparation_id:
+        return
+    value.update(status=state, job_id=job_id)
+    if error:
+        value["error"] = error
+    _atomic(path, value)
+
+
+def _record_prepared_cache(root, options, result):
+    """Index completed per-source packages for cross-request checkpoint reuse."""
+    from .archive import RecordingArchive
+    from .preparation import register_prepared_part
+    staging_root = Path(options["staging_root"])
+    staged = RecordingArchive(staging_root)
+    root_path = Path(root)
+    private = root_path / ".preparations" / options["preparation_id"]
+    state_path = private / "preparation.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    pipeline_options = options.get("pipeline_options") or {}
+    part_archive = staged.part_archive(state["recording_id"]) if len(state.get("recording_ids", [])) > 1 else staged
+    for rid in state.get("recording_ids", []):
+        try:
+            part_archive.get(rid)
+        except (KeyError, TypeError, ValueError):
+            continue
+        register_prepared_part(root_path, part_archive.root, rid, pipeline_options)
 
 
 def main(argv=None):

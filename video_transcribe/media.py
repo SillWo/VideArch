@@ -81,8 +81,6 @@ def _parse_timestamp(value: Any) -> str | None:
         parsed = _datetime.datetime.fromisoformat(raw)
     except ValueError:
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=_datetime.timezone.utc)
     return parsed.isoformat()
 
 
@@ -98,21 +96,24 @@ def _probe(source: Path) -> dict[str, Any]:
     videos = [stream for stream in streams if stream.get("codec_type") == "video"]
     kind = "video" if videos else "audio" if audio else "unknown"
     fmt = raw.get("format") or {}
-    try:
-        duration = float(fmt.get("duration"))
-    except (TypeError, ValueError):
-        duration = max((_number(s.get("duration")) or 0.0 for s in streams), default=0.0)
-    duration = duration if math.isfinite(duration) and duration >= 0 else None
+    duration = _number(fmt.get("duration"))
+    if duration is None:
+        stream_durations = [_number(s.get("duration")) for s in streams]
+        stream_durations = [value for value in stream_durations if value is not None and value >= 0]
+        duration = max(stream_durations) if stream_durations else None
+    duration = duration if duration is not None and math.isfinite(duration) and duration >= 0 else None
     video = videos[0] if videos else {}
     candidates: list[dict[str, str]] = []
     for metadata, source_name in ((fmt.get("tags") or {}, "format"),
                                   *((s.get("tags") or {}, f"stream:{s.get('index')}") for s in streams)):
         for key, value in metadata.items():
             if key.lower() in {"creation_time", "date", "date_recorded", "recorded_date"}:
-                parsed = _parse_timestamp(str(value))
+                raw_value = str(value)
+                parsed = _parse_timestamp(raw_value)
                 if parsed:
                     candidates.append({"value": parsed, "provenance": "ffprobe", "source": source_name,
-                                       "field": key})
+                                       "field": key, "raw_value": raw_value,
+                                       "timezone_known": _datetime.datetime.fromisoformat(parsed).tzinfo is not None})
     # st_birthtime is the platform's explicit creation/birth time. Never use st_ctime,
     # which is metadata-change time on Unix and is not recording creation.
     try:

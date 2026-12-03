@@ -14,6 +14,8 @@ from .cli import _frames, _read_transcript
 from .config import resolve_config
 from .jobs import JobManager
 from .setup import ArchiveSetup
+from .preparation import (find_active_preparation, inspect_media_files, prepare_media_files,
+                          read_prepared_transcript, reuse_staged_part, _sha256)
 
 
 def _catalog(config):
@@ -72,6 +74,15 @@ def create_server(root=None, config_file=None, contextual:bool=False):
         return (scoped_config,RecordingArchive(scoped_config.root),_catalog(scoped_config),
                 JobManager(scoped_config.root,scoped_config))
 
+    def selected_config(archive_root):
+        if contextual:
+            if archive_root is None:
+                raise ValueError("archive_root is required for every archive tool in contextual mode")
+            return setup.archive_config(archive_root)
+        if archive_root is None:
+            return config
+        return setup.archive_config(archive_root)
+
     @server.tool(description="Resolve current project or personal archive setup without creating files.", annotations=read_annotations)
     def archive_setup_status(context:dict[str,Any]|None=None) -> str:
         return dump(setup.status(context))
@@ -114,13 +125,30 @@ def create_server(root=None, config_file=None, contextual:bool=False):
         return dump(current_jobs.submit("__models__",{"kind":"model_setup","profiles":profiles,"backend":backend},start_worker=True))
 
     @server.tool(description="Submit durable preparation. This is the only read/write discovery tool that starts processing.", annotations=write_annotations)
-    def prepare_recording(path:str|None=None,recording_id:str|None=None,options:dict[str,Any]|None=None,archive_root:str|None=None) -> str:
-        if (path is None) == (recording_id is None):
-            raise ValueError("Provide exactly one of path or recording_id")
+    def prepare_recording(path:str|None=None,paths:list[str]|None=None,recording_id:str|None=None,options:dict[str,Any]|None=None,archive_root:str|None=None) -> str:
+        supplied = sum(value is not None for value in (path, paths, recording_id))
+        if supplied != 1:
+            raise ValueError("Provide exactly one of path, paths, or recording_id")
+        if paths is not None and len(paths) < 2:
+            raise ValueError("paths requires at least two files; use path for one file")
         _,current_archive,_,current_jobs=scoped(archive_root,refresh=True)
-        manifest=current_archive.import_file(path) if path is not None else current_archive.get(recording_id)
+        if paths is not None:
+            manifest=current_archive.import_files(paths)
+        else:
+            manifest=current_archive.import_file(path) if path is not None else current_archive.get(recording_id)
         rid=manifest["recording_id"]
         options=options or {}
+        if paths is not None:
+            source_hashes=[item.get("sha256") for item in manifest.get("source", {}).get("parts", [])]
+        elif path is not None:
+            source_hashes=[manifest.get("source", {}).get("sha256")]
+        else:
+            source_hashes=[]
+        active_preparation=find_active_preparation(current_archive.root,source_hashes,options,jobs=current_jobs) if source_hashes else None
+        if active_preparation:
+            return dump({"recording_id":rid,"manifest":current_archive.get(rid),
+                         "job":active_preparation["job"],"preparation_id":active_preparation["preparation_id"],
+                         "publication_pending":True,"next_actions":["job_status","prepare_recording"]})
         reprocess=options.get("reprocess") is True
         if transcript_is_ready(manifest) and not reprocess:
             explicit_options={key:value for key,value in options.items() if key!="reprocess"}
@@ -138,9 +166,27 @@ def create_server(root=None, config_file=None, contextual:bool=False):
         elif transcript_is_ready(manifest) and not reprocess:
             job=None; next_actions=["read_transcript","publish_summary"]
         else:
+            if path is not None:
+                reuse_staged_part(current_archive.root, manifest.get("source", {}).get("sha256"),
+                                  current_archive, rid, options)
             job=current_jobs.submit(rid,options,start_worker=True)
             next_actions=["job_status", "publish_summary"]
         return dump({"recording_id":rid,"manifest":manifest,"job":job,"next_actions":next_actions})
+
+    @server.tool(name="inspect_media_files", description="Inspect explicitly selected local media without importing files or starting jobs.", annotations=read_annotations)
+    def inspect_media_files_tool(paths:list[str],archive_root:str|None=None) -> str:
+        current_config=selected_config(archive_root)
+        return dump(inspect_media_files(current_config,paths))
+
+    @server.tool(name="prepare_media_files", description="Prepare explicitly selected media in a private staging archive outside the meeting catalog.", annotations=write_annotations)
+    def prepare_media_files_tool(paths:list[str],options:dict[str,Any]|None=None,archive_root:str|None=None) -> str:
+        current_config=selected_config(archive_root)
+        return dump(prepare_media_files(current_config,paths,options))
+
+    @server.tool(name="read_prepared_transcript", description="Read paginated transcript evidence from a private preparation archive.", annotations=read_annotations)
+    def read_prepared_transcript_tool(preparation_id:str,part_id:str|None=None,start:float|None=None,end:float|None=None,limit:int=100,offset:int=0,archive_root:str|None=None) -> str:
+        current_config=selected_config(archive_root)
+        return dump(read_prepared_transcript(current_config,preparation_id,part_id,start,end,min(max(0,limit),500),offset))
 
     @server.tool(description="Cancel a queued or running durable job.", annotations=write_annotations)
     def cancel_job(job_id:str,archive_root:str|None=None) -> str:
@@ -197,6 +243,14 @@ def create_server(root=None, config_file=None, contextual:bool=False):
         if confirmed is not True: raise ValueError("confirmed=true is required to delete recording media")
         _,current_archive,current_catalog,_=scoped(archive_root)
         result=current_archive.delete_media(recording_id); current_catalog.rebuild(semantic=False); return dump(result)
+
+    @server.tool(description="Delete a recording and its package after explicit confirmation; optionally replace it with a ready recording.", annotations={**write_annotations,"destructiveHint":True})
+    def delete_recording(recording_id:str,confirmed:bool,replacement_recording_id:str|None=None,archive_root:str|None=None) -> str:
+        if confirmed is not True: raise ValueError("confirmed=true is required to delete a recording")
+        _,current_archive,current_catalog,_=scoped(archive_root)
+        result=current_archive.delete_recording(recording_id,confirmed=True,replacement_recording_id=replacement_recording_id)
+        current_catalog.rebuild(semantic=False)
+        return dump(result)
 
     return server
 

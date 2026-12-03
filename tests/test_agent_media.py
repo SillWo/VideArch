@@ -60,6 +60,36 @@ def test_probe_returns_dimensions_streams_and_metadata(synthetic_video: Path) ->
         assert all(candidate["field"] != "st_ctime" for candidate in result["date_candidates"])
 
 
+def test_probe_preserves_timezone_evidence_for_embedded_naive_timestamp(synthetic_audio: Path, tmp_path: Path) -> None:
+    from video_transcribe.inspection import inspect_media_files
+    media_path = tmp_path / "naive-date.wav"
+    _run(FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", str(synthetic_audio),
+         "-metadata", "date=2025-01-02T03:04:05", "-c:a", "copy", str(media_path))
+    probe = media.probe_media(media_path)
+    candidate = next(item for item in probe["date_candidates"] if item["field"].lower() == "date")
+    assert candidate["raw_value"] == "2025-01-02T03:04:05"
+    assert candidate["timezone_known"] is False
+    inspected = inspect_media_files(tmp_path / "no-archive", [media_path], probe=lambda _: probe)
+    assert inspected["files"][0]["recording_time"]["status"] == "unknown"
+
+
+def test_missing_probe_durations_remain_unknown_for_inspection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from video_transcribe.inspection import inspect_media_files
+    first, second = tmp_path / "missing-duration-a.wav", tmp_path / "missing-duration-b.wav"
+    first.write_bytes(b"first"); second.write_bytes(b"second")
+    raw = {"format": {}, "streams": [{"codec_type": "audio", "index": 0,
+                                       "tags": {"creation_time": "2025-01-01T00:00:00Z"}}]}
+    monkeypatch.setattr(media, "_tool", lambda _: "ffprobe")
+    monkeypatch.setattr(media, "_run_json", lambda *args, **kwargs: raw)
+    first_probe = media.probe_media(first)
+    assert first_probe["duration_seconds"] is None
+    second_probe = {"duration_seconds": 1, "date_candidates": [
+        {"value": "2025-01-01T00:00:01Z", "provenance": "ffprobe"}]}
+    inspected = inspect_media_files(tmp_path / "no-archive", [first, second],
+        probe=lambda path: first_probe if path.name == first.name else second_probe)
+    assert inspected["adjacency"][0]["reason"] == "unknown_duration"
+
+
 def test_extract_frames_keeps_native_size_change_and_checkpoint(synthetic_video: Path, tmp_path: Path) -> None:
     result = media.extract_frames(synthetic_video, tmp_path / "recording", sample_seconds=0.5,
                                   checkpoint_seconds=1.0)

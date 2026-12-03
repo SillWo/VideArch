@@ -5,6 +5,8 @@ import contextlib
 import hashlib
 import json
 import os
+import math
+import sqlite3
 import shutil
 import threading
 import uuid
@@ -92,6 +94,21 @@ def transcript_is_ready(manifest: dict) -> bool:
     return stage.get("status") in {"ready","empty"} and revision>0
 
 
+def technical_pipeline_is_ready(manifest: dict) -> bool:
+    """Whether all technical outputs exist and the agent summary may be written."""
+    stages = manifest.get("stages", {})
+    if stages.get("transcript", {}).get("status") not in {"ready", "empty"}:
+        return False
+    if stages.get("pipeline", {}).get("status") not in {"awaiting_summary", "ready"}:
+        return False
+    if stages.get("media", {}).get("status") != "ready" or stages.get("compression", {}).get("status") != "ready":
+        return False
+    frame_status = stages.get("frames", {}).get("status")
+    if manifest.get("media", {}).get("kind") == "video":
+        return frame_status in {"ready", "available"}
+    return frame_status in {None, "ready", "available", "not_applicable"}
+
+
 class RecordingArchive:
     def __init__(self, root: str | Path):
         self.root = Path(root).expanduser().absolute()
@@ -129,6 +146,8 @@ class RecordingArchive:
         digest = _sha(source)
         rid = str(uuid.uuid5(_NAMESPACE, digest))
         with _lock(self.root):
+            if (self.root / ".deletions" / f"{rid}.json").exists():
+                raise RuntimeError("Recording deletion is pending; import is blocked until cleanup completes")
             meetings = self.root / "meetings"
             for entry in meetings.glob("*/manifest.json"):
                 old = _read(entry, {})
@@ -195,6 +214,166 @@ class RecordingArchive:
             (folder / "transcript.md").write_text("", encoding="utf-8")
             return manifest
 
+    def import_files(self, paths: list[str | Path], title: str | None = None) -> dict:
+        """Import an ordered, multi-file recording as an independent package."""
+        if not isinstance(paths, (list, tuple)) or len(paths) < 2:
+            raise ValueError("At least two files are required for a composite recording")
+        sources = [Path(p).expanduser().resolve(strict=True) for p in paths]
+        if any(not p.is_file() for p in sources):
+            raise ValueError("Every source must be a file")
+        digests = [_sha(p) for p in sources]
+        if len(set(digests)) != len(digests):
+            raise ValueError("Composite recordings cannot contain duplicate file content")
+        sequence_hash = hashlib.sha256(json.dumps(digests, separators=(",", ":")).encode()).hexdigest()
+        rid = str(uuid.uuid5(_NAMESPACE, "composite:" + sequence_hash))
+        with _lock(self.root):
+            return self._import_files_locked(sources, digests, sequence_hash, rid, title)
+
+    def _import_files_locked(self, sources, digests, sequence_hash, rid, title):
+        if (self.root / ".deletions" / f"{rid}.json").exists():
+            raise RuntimeError("Composite deletion is pending; import is blocked until cleanup completes")
+        part_archive = RecordingArchive(self.directory(rid) / "parts")
+        folder = self.directory(rid)
+        existing = _read(folder / "manifest.json")
+        if isinstance(existing, dict) and existing.get("source", {}).get("sha256") == sequence_hash:
+            return existing
+        refs, offset = [], 0.0
+        for source, digest in zip(sources, digests):
+            part = part_archive.import_file(source)
+            if part["source"]["sha256"] != digest:
+                raise OSError("Source changed while importing composite recording")
+            duration = (part.get("source", {}).get("metadata") or {}).get("duration_seconds")
+            if duration is None:
+                duration = (part.get("media") or {}).get("duration_seconds")
+            if isinstance(duration, (int, float)) and (not math.isfinite(float(duration)) or duration < 0):
+                duration = None
+            refs.append({"part_id": part["recording_id"], "directory": f"parts/meetings/{part['recording_id']}",
+                         "source": part["source"], "media": part["media"], "metadata": part.get("source", {}).get("metadata", {}),
+                         "duration_seconds": duration, "stages": part.get("stages", {}),
+                         "offset_seconds": offset if duration is not None else None})
+            if offset is not None and isinstance(duration, (int, float)) and math.isfinite(float(duration)) and duration >= 0:
+                offset += float(duration)
+            else:
+                offset = None
+        kinds = [r["media"].get("kind") for r in refs]
+        folder.mkdir(parents=True, exist_ok=True)
+        manifest = {"schema_version": 2, "recording_id": rid, "title": title or sources[0].stem,
+                    "source": {"filename": [p.name for p in sources], "sha256": sequence_hash,
+                               "parts": [{"sha256": d, "filename": p.name} for p, d in zip(sources, digests)]},
+                    "media": {"present": True, "kind": "video" if "video" in kinds else "audio", "parts": refs},
+                    "parts": refs, "stages": {"transcript": {"status": "pending"}, "summary": {"status": "pending"}},
+                    "date": {"status": "unknown", "confirmed": None, "candidates": []},
+                    "revision": 1, "transcript_revision": 0}
+        _atomic(folder / "manifest.json", manifest)
+        _atomic(folder / "transcript.json", {"segments": [], "execution": None})
+        (folder / "transcript.md").write_text("", encoding="utf-8")
+        return manifest
+
+    def part_archive(self, recording_id: str) -> "RecordingArchive":
+        manifest = self.get(recording_id)
+        if manifest.get("schema_version") != 2 or not isinstance(manifest.get("parts"), list):
+            raise ValueError("Recording is not composite")
+        return RecordingArchive(self.directory(recording_id) / "parts")
+
+    def assemble_parts(self, recording_id: str) -> dict:
+        """Combine completed part transcripts on a continuous global timeline."""
+        with _lock(self.root):
+            manifest = self.get(recording_id)
+            if manifest.get("schema_version") != 2:
+                raise ValueError("Recording is not composite")
+            pa = self.part_archive(recording_id)
+            all_segments, all_frames, offset = [], [], 0.0
+            updated_refs = []
+            for ref in manifest.get("parts", []):
+                part = pa.get(ref["part_id"])
+                part_job_status = part.get("stages", {}).get("job", {}).get("status")
+                if (not technical_pipeline_is_ready(part) or
+                        (part_job_status is not None and part_job_status not in {"awaiting_summary", "completed", "ready"})):
+                    raise ValueError(f"Part {ref['part_id']} transcript is incomplete")
+                duration = (part.get("source", {}).get("metadata") or {}).get("duration_seconds")
+                if duration is None:
+                    duration = part.get("media", {}).get("duration_seconds")
+                if not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or duration < 0:
+                    raise ValueError(f"Part {ref['part_id']} duration is unknown")
+                ref = dict(ref); ref.update({"source": part.get("source"), "media": part.get("media"),
+                         "metadata": part.get("source", {}).get("metadata", {}), "duration_seconds": float(duration), "offset_seconds": offset,
+                         "stages": part.get("stages", {})})
+                updated_refs.append(ref)
+                part_dir = pa.directory(ref["part_id"])
+                part_media = ref.get("media", {})
+                media_rel = part_media.get("path")
+                media_uri = None
+                composite_media_path = None
+                if part_media.get("present") and isinstance(media_rel, str):
+                    rel_path = Path(media_rel)
+                    part_media_root = part_dir / "media"
+                    media_file = part_dir.joinpath(*rel_path.parts)
+                    if (rel_path.is_absolute() or ".." in rel_path.parts or part_media_root.is_symlink() or
+                            media_file.is_symlink() or not media_file.is_file() or
+                            not media_file.resolve().is_relative_to(part_media_root.resolve())):
+                        raise ValueError(f"Part {ref['part_id']} media path escapes its package or is missing")
+                    media_uri = media_file.resolve().as_uri()
+                    composite_media_path = f"parts/meetings/{ref['part_id']}/{media_rel}"
+                data = _read(part_dir / "transcript.json", {"segments": []})
+                for seg in data.get("segments", []):
+                    local_start, local_end = seg.get("start"), seg.get("end")
+                    speaker = seg.get("speaker")
+                    item = dict(seg)
+                    item.update({"id": f"{ref['part_id']}:{seg.get('id', '')}", "part_id": ref["part_id"], "local_start": local_start, "local_end": local_end,
+                                 "global_start": offset + local_start if isinstance(local_start, (int,float)) else None,
+                                 "global_end": offset + local_end if isinstance(local_end, (int,float)) else None,
+                                 "start": offset + local_start if isinstance(local_start, (int,float)) else None,
+                                 "end": offset + local_end if isinstance(local_end, (int,float)) else None,
+                                 "speaker": f"{ref['part_id']}:{speaker}" if speaker else None,
+                                 "local_speaker": speaker,
+                                 "media_path": composite_media_path,
+                                 "media_uri": media_uri})
+                    all_segments.append(item)
+                frames_data = _read(part_dir / "frames.json", {"frames": []})
+                for frame in frames_data.get("frames", []):
+                    frame_rel = Path(str(frame.get("path", "")))
+                    frame_file = part_dir.joinpath(*frame_rel.parts)
+                    if frame_rel.is_absolute() or ".." in frame_rel.parts or frame_file.is_symlink() or not frame_file.resolve().is_relative_to(part_dir.resolve()):
+                        raise ValueError(f"Part {ref['part_id']} frame path escapes its package")
+                    item = dict(frame); item.update({"id": f"{ref['part_id']}:{frame.get('id', '')}", "part_id": ref["part_id"],
+                        "path": f"parts/meetings/{ref['part_id']}/{frame.get('path','')}",
+                        "media_path": composite_media_path,
+                        "media_uri": media_uri,
+                        "local_start": frame.get("start"), "local_end": frame.get("end"),
+                        "global_start": offset + frame["start"] if isinstance(frame.get("start"),(int,float)) else None,
+                        "global_end": offset + frame["end"] if isinstance(frame.get("end"),(int,float)) else None,
+                        "start": offset + frame["start"] if isinstance(frame.get("start"),(int,float)) else None,
+                        "end": offset + frame["end"] if isinstance(frame.get("end"),(int,float)) else None})
+                    all_frames.append(item)
+                offset += float(duration)
+            folder = self.directory(recording_id)
+            manifest["parts"] = updated_refs
+            manifest["media"]["parts"] = updated_refs
+            signature_value = {"parts": [{"part_id": ref["part_id"], "transcript_revision": pa.get(ref["part_id"]).get("transcript_revision"),
+                                           "source_sha256": ref.get("source", {}).get("sha256"), "media_path": ref.get("media", {}).get("path"),
+                                           "duration_seconds": ref.get("duration_seconds")} for ref in updated_refs],
+                               "segments": all_segments, "frames": all_frames}
+            assembly_signature = hashlib.sha256(json.dumps(signature_value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            old_transcript = _read(folder / "transcript.json", {})
+            old_frames = _read(folder / "frames.json", {"frames": []})
+            if (manifest.get("assembly_signature") == assembly_signature and old_transcript.get("segments") == all_segments and
+                    old_frames.get("frames", []) == all_frames):
+                return manifest
+            manifest["assembly_signature"] = assembly_signature
+            manifest["transcript_revision"] = int(manifest.get("transcript_revision", 0)) + 1
+            manifest["revision"] = int(manifest.get("revision", 0)) + 1
+            manifest.setdefault("stages", {})["transcript"] = {"status": "ready" if all_segments else "empty"}
+            if manifest["stages"].get("summary", {}).get("status") == "ready":
+                manifest["stages"]["summary"]["status"] = "stale"
+            _atomic(folder / "transcript.json", {"segments": all_segments, "execution": None})
+            lines = [f"[{s.get('global_start') if s.get('global_start') is not None else '?'}] {s.get('speaker') or 'Unknown speaker'}: {s.get('text','')}" for s in all_segments]
+            (folder / "transcript.md").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            if all_frames: _atomic(folder / "frames.json", {"frames": all_frames})
+            else:
+                with contextlib.suppress(FileNotFoundError): (folder / "frames.json").unlink()
+            _atomic(folder / "manifest.json", manifest)
+            return manifest
+
     def write_transcript(self, recording_id: str, segments: list[dict], execution: dict | None = None) -> dict:
         with _lock(self.root):
             manifest = self.get(recording_id)
@@ -202,7 +381,7 @@ class RecordingArchive:
             normalized = []
             for i, raw in enumerate(segments):
                 s = dict(raw)
-                normalized.append({"id": str(s.get("id", i)), "start": s.get("start"), "end": s.get("end"),
+                normalized.append({**s, "id": str(s.get("id", i)), "start": s.get("start"), "end": s.get("end"),
                                    "text": str(s.get("text", "")), "speaker": s.get("speaker")})
             manifest["transcript_revision"] = int(manifest.get("transcript_revision", 0)) + 1
             manifest["revision"] = int(manifest.get("revision", 0)) + 1
@@ -228,6 +407,12 @@ class RecordingArchive:
                 raise ValueError("Summary text must not be empty")
             if not coverage_complete:
                 raise ValueError("Whole-transcript coverage must be explicitly complete")
+            if manifest.get("schema_version") == 2:
+                pa = self.part_archive(recording_id)
+                for part in manifest.get("parts", []):
+                    pm = pa.get(part["part_id"])
+                    if not technical_pipeline_is_ready(pm):
+                        raise ValueError("Every composite part must have a completed technical pipeline before summary publication")
             folder = self.directory(recording_id)
             temp = folder / "summary.md.tmp"
             temp.write_text(str(text).rstrip() + "\n", encoding="utf-8")
@@ -321,6 +506,20 @@ class RecordingArchive:
     def delete_media(self, recording_id: str) -> dict:
         with _lock(self.root):
             m = self.get(recording_id)
+            if m.get("schema_version") == 2:
+                if self._has_active_work(recording_id, m):
+                    raise RuntimeError("Cannot delete media while a stage is active")
+                pa = self.part_archive(recording_id)
+                updated = []
+                for ref in m.get("parts", []):
+                    part = pa.delete_media(ref["part_id"])
+                    updated.append({**ref, "media": part.get("media", {"present": False})})
+                m["parts"] = updated
+                m["media"]["parts"] = updated
+                m["media"]["present"] = False
+                m["revision"] = int(m.get("revision", 0)) + 1
+                _atomic(self.directory(recording_id) / "manifest.json", m)
+                return m
             if any(isinstance(v, dict) and v.get("status") == "active" for v in m.get("stages", {}).values()):
                 raise RuntimeError("Cannot delete media while a stage is active")
             folder = self.directory(recording_id)
@@ -338,6 +537,139 @@ class RecordingArchive:
             m["revision"] = int(m.get("revision", 0)) + 1
             _atomic(folder / "manifest.json", m)
             return m
+
+    def _has_active_work(self, recording_id: str, manifest: dict | None = None) -> bool:
+        active = {"active", "queued", "running", "cancelling", "awaiting_cpu_approval"}
+        if manifest is not None:
+            for value in (manifest.get("stages") or {}).values():
+                if isinstance(value, dict) and value.get("status") in active:
+                    return True
+            if manifest.get("schema_version") == 2:
+                nested = self.part_archive(recording_id)
+                for ref in manifest.get("parts", []):
+                    try: child = nested.get(ref["part_id"])
+                    except KeyError: continue
+                    if nested._has_active_work(ref["part_id"], child):
+                        return True
+        db_path = self.root / "jobs.sqlite3"
+        if db_path.is_file():
+            try:
+                with sqlite3.connect(db_path) as db:
+                    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if "jobs" in tables and db.execute(
+                        "SELECT 1 FROM jobs WHERE recording_id=? AND state IN (?,?,?,?) LIMIT 1",
+                        (recording_id, "queued", "running", "cancelling", "awaiting_cpu_approval")).fetchone():
+                        return True
+            except sqlite3.Error as exc:
+                raise RuntimeError(f"Cannot verify active jobs before deletion: {exc}") from exc
+        return False
+
+    def _remove_prepared_cache_references(self, package: Path) -> int:
+        cache = self.root / ".prepared_media"
+        if not cache.is_dir() or cache.is_symlink():
+            return 0
+        deleted = package.resolve()
+        removed = 0
+        for metadata_path in cache.glob("*/part.json"):
+            if metadata_path.is_symlink() or not metadata_path.resolve().is_relative_to(cache.resolve()):
+                continue
+            metadata = _read(metadata_path)
+            if not isinstance(metadata, dict):
+                continue
+            try:
+                rid = self._id(metadata.get("recording_id"))
+                archive_root = Path(metadata.get("archive_root", "")).expanduser().resolve()
+                target = (archive_root / "meetings" / rid).resolve()
+            except (TypeError, ValueError, OSError):
+                continue
+            if target != deleted and not target.is_relative_to(deleted):
+                continue
+            entry = metadata_path.parent
+            metadata_path.unlink()
+            removed += 1
+            try: entry.rmdir()
+            except OSError: pass
+        return removed
+
+    def _finalize_recording_delete(self, rid: str, marker: Path, replacement_recording_id: str | None) -> dict:
+        try:
+            from .catalog import Catalog
+            Catalog(self.root).rebuild(semantic=False)
+            marker.unlink(missing_ok=True)
+        except Exception as exc:
+            raise RuntimeError(f"Recording deletion incomplete: data removed, index cleanup failed; tombstone retained at {marker}: {exc}") from exc
+        return {"recording_id": rid, "deleted": True, "replacement_recording_id": replacement_recording_id}
+
+    def delete_recording(self, recording_id: str, confirmed: bool = False,
+                         replacement_recording_id: str | None = None) -> dict:
+        if not confirmed:
+            raise ValueError("confirmed=True is required to delete a recording")
+        rid = self._id(recording_id)
+        with _lock(self.root):
+            tombstone_dir = self.root / ".deletions"
+            marker = tombstone_dir / f"{rid}.json"
+            pending = _read(marker)
+            if isinstance(pending, dict):
+                requested_replacement = pending.get("replacement_recording_id")
+                if replacement_recording_id is not None and replacement_recording_id != requested_replacement:
+                    raise ValueError("A deletion retry must use the original replacement_recording_id")
+                if self._has_active_work(rid, pending.get("manifest")):
+                    raise RuntimeError("Cannot resume deletion while a job is active")
+                folder = self.directory(rid)
+                if folder.exists():
+                    try:
+                        shutil.rmtree(folder)
+                    except OSError as exc:
+                        raise RuntimeError(f"Recording deletion incomplete; tombstone retained at {marker}: {exc}") from exc
+                try:
+                    self._remove_prepared_cache_references(folder)
+                except OSError as exc:
+                    raise RuntimeError(f"Recording deletion incomplete; preparation index cleanup failed; tombstone retained at {marker}: {exc}") from exc
+                return self._finalize_recording_delete(rid, marker, requested_replacement)
+            manifest = self.get(rid)
+            if self._has_active_work(rid, manifest):
+                raise RuntimeError("Cannot delete a recording while a job is active")
+            if replacement_recording_id is not None:
+                replacement_id = self._id(replacement_recording_id)
+                if replacement_id == rid:
+                    raise ValueError("Replacement recording must differ from the recording being deleted")
+                replacement = self.get(replacement_id)
+                replacement_summary = replacement.get("stages", {}).get("summary", {})
+                if (replacement.get("schema_version") != 2 or replacement_summary.get("status") != "ready" or
+                        replacement_summary.get("transcript_revision") != replacement.get("transcript_revision") or
+                        not replacement_summary.get("coverage_complete")):
+                    raise ValueError("Replacement must be a summarized composite recording")
+                old_parts = manifest.get("parts") if manifest.get("schema_version") == 2 else [{"source": manifest.get("source", {})}]
+                new_parts = replacement.get("parts", [])
+                old_hashes = {p.get("source", {}).get("sha256") for p in old_parts}
+                new_hashes = {p.get("source", {}).get("sha256") for p in new_parts}
+                if not old_hashes.issubset(new_hashes):
+                    raise ValueError("Replacement does not contain independent copies of every source file")
+                pa = self.part_archive(replacement_id)
+                for p in new_parts:
+                    part = pa.get(p["part_id"])
+                    media = part.get("media", {})
+                    rel = media.get("path")
+                    part_folder = pa.directory(p["part_id"])
+                    candidate = part_folder.joinpath(*Path(rel).parts) if isinstance(rel, str) and not Path(rel).is_absolute() and ".." not in Path(rel).parts else None
+                    media_root = part_folder / "media"
+                    if (not media.get("present") or candidate is None or candidate.is_symlink() or not candidate.is_file() or
+                            media_root.is_symlink() or not candidate.resolve().is_relative_to(media_root.resolve())):
+                        raise ValueError("Replacement part media is not independently retained")
+                    if not technical_pipeline_is_ready(part):
+                        raise ValueError("Replacement part technical pipeline is incomplete")
+            folder = self.directory(rid)
+            _atomic(marker, {"recording_id": rid, "replacement_recording_id": replacement_recording_id,
+                             "parts": manifest.get("parts", []), "manifest": manifest})
+            try:
+                shutil.rmtree(folder)
+            except OSError as exc:
+                raise RuntimeError(f"Recording deletion incomplete; tombstone retained at {marker}: {exc}") from exc
+            try:
+                self._remove_prepared_cache_references(folder)
+            except OSError as exc:
+                raise RuntimeError(f"Recording removed, but preparation index cleanup incomplete; tombstone retained at {marker}: {exc}") from exc
+            return self._finalize_recording_delete(rid, marker, replacement_recording_id)
 
     def migrate_legacy(self, legacy_root: str | Path) -> dict:
         from services.meeting_archive import MeetingArchive

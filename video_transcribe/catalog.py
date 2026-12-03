@@ -12,7 +12,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from .archive import RecordingArchive, _read
+from .archive import RecordingArchive, _read, technical_pipeline_is_ready
 
 
 class Catalog:
@@ -30,13 +30,15 @@ class Catalog:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("CREATE TABLE IF NOT EXISTS recordings (recording_id TEXT PRIMARY KEY, title TEXT, summary TEXT, date TEXT, date_status TEXT, kind TEXT, ready INTEGER, media INTEGER, manifest TEXT, signature TEXT)")
-        db.execute("CREATE TABLE IF NOT EXISTS evidence (recording_id TEXT, evidence_id TEXT, kind TEXT, start REAL, end REAL, text TEXT, content_hash TEXT, PRIMARY KEY(recording_id,evidence_id,kind))")
+        db.execute("CREATE TABLE IF NOT EXISTS evidence (recording_id TEXT, evidence_id TEXT, kind TEXT, start REAL, end REAL, text TEXT, content_hash TEXT, provenance TEXT, PRIMARY KEY(recording_id,evidence_id,kind))")
         db.execute("CREATE TABLE IF NOT EXISTS vectors (model TEXT, recording_id TEXT, evidence_id TEXT, kind TEXT, content_hash TEXT, vector BLOB, PRIMARY KEY(model,recording_id,evidence_id,kind))")
         # Older draft catalogs are disposable, but keep them upgradeable in place.
         if "signature" not in {row[1] for row in db.execute("PRAGMA table_info(recordings)")}:
             db.execute("ALTER TABLE recordings ADD COLUMN signature TEXT")
         if "content_hash" not in {row[1] for row in db.execute("PRAGMA table_info(evidence)")}:
             db.execute("ALTER TABLE evidence ADD COLUMN content_hash TEXT")
+        if "provenance" not in {row[1] for row in db.execute("PRAGMA table_info(evidence)")}:
+            db.execute("ALTER TABLE evidence ADD COLUMN provenance TEXT")
         try:
             db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(recording_id UNINDEXED,evidence_id UNINDEXED,kind UNINDEXED,text)")
         except sqlite3.OperationalError:
@@ -61,7 +63,7 @@ class Catalog:
 
     @staticmethod
     def _signature(path: Path, manifest: dict) -> str:
-        items = ["catalog-format:2", json.dumps(manifest, sort_keys=True, ensure_ascii=False)]
+        items = ["catalog-format:3", json.dumps(manifest, sort_keys=True, ensure_ascii=False)]
         for name in ("transcript.json", "summary.md"):
             file = path.parent / name
             try:
@@ -107,6 +109,8 @@ class Catalog:
                 manifest = _read(path)
                 if not isinstance(manifest, dict): continue
                 rid = str(manifest.get("recording_id") or path.parent.name)
+                if (self.root / ".deletions" / f"{rid}.json").exists():
+                    continue
                 seen.add(rid)
                 signature = self._signature(path, manifest)
                 if existing.get(rid) == signature:
@@ -118,26 +122,37 @@ class Catalog:
                 summary_stage=manifest.get("stages",{}).get("summary",{})
                 summary_valid=(summary_stage.get("status")=="ready" and
                                summary_stage.get("transcript_revision")==manifest.get("transcript_revision"))
+                if manifest.get("schema_version") == 2 and manifest.get("stages", {}).get("transcript", {}).get("status") not in {"ready", "empty"}:
+                    summary_valid = False
                 summary = summary_path.read_text(encoding="utf-8") if summary_valid and summary_path.is_file() else ""
                 date_info = manifest.get("date", {})
                 day = date_info.get("confirmed") if date_info.get("status") == "confirmed" else None
                 if day:
                     try: date.fromisoformat(day)
                     except (ValueError, TypeError): day = None
-                ready = int(summary_valid)
+                composite_complete = True
+                if manifest.get("schema_version") == 2:
+                    for part in manifest.get("parts", []):
+                        child = _read(path.parent / part.get("directory", "") / "manifest.json", {})
+                        if not technical_pipeline_is_ready(child):
+                            composite_complete = False
+                            break
+                ready = int(summary_valid and composite_complete)
+                if not composite_complete:
+                    summary = ""
                 media = int(bool(manifest.get("media", {}).get("present")))
                 kind = str(manifest.get("media", {}).get("kind") or "unknown")
                 db.execute("INSERT OR REPLACE INTO recordings VALUES(?,?,?,?,?,?,?,?,?,?)",
                            (rid, manifest.get("title", ""), summary, day, date_info.get("status", "unknown"), kind, ready, media, json.dumps(manifest, ensure_ascii=False), signature))
-                rows = [(rid, "title", "title", None, None, str(manifest.get("title") or "")),
-                        (rid, "summary", "summary", None, None, summary)]
+                rows = [(rid, "title", "title", None, None, str(manifest.get("title") or ""), "{}"),
+                        (rid, "summary", "summary", None, None, summary, "{}")]
                 transcript = _read(path.parent / "transcript.json", {"segments": []})
                 for i, segment in enumerate(transcript.get("segments", [])):
-                    rows.append((rid, str(segment.get("id", i)), "transcript", segment.get("start"), segment.get("end"), str(segment.get("text") or "")))
+                    rows.append((rid, str(segment.get("id", i)), "transcript", segment.get("start"), segment.get("end"), str(segment.get("text") or ""), json.dumps(segment, ensure_ascii=False)))
                 rows=[row for row in rows if row[5].strip()]
                 for row in rows:
                     content_hash = hashlib.sha256(row[5].encode("utf-8")).hexdigest()
-                    db.execute("INSERT OR REPLACE INTO evidence VALUES(?,?,?,?,?,?,?)", (*row, content_hash))
+                    db.execute("INSERT OR REPLACE INTO evidence VALUES(?,?,?,?,?,?,?,?)", (*row[:6], content_hash, row[6]))
                     if self._fts:
                         db.execute("INSERT INTO evidence_fts VALUES(?,?,?,?)", (row[0], row[1], row[2], row[5]))
                 # Changed IDs and content hashes invalidate only that package's stale vectors.
@@ -183,7 +198,7 @@ class Catalog:
     def _tokens(text: str) -> list[str]:
         return list(dict.fromkeys(x.casefold() for x in re.findall(r"[\w-]+", text, flags=re.UNICODE) if len(x) > 1))
 
-    def _filtered(self, db, filters):
+    def _filtered(self, db, filters, *, exclude_incomplete_composite=False):
         rows = [dict(x) for x in db.execute("SELECT * FROM recordings")]
         start, end = filters.get("date_from"), filters.get("date_to")
         undated = filters.get("undated", filters.get("date_group") == "undated")
@@ -191,6 +206,8 @@ class Catalog:
         has_media = filters.get("has_media", filters.get("media"))
         out = []
         for r in rows:
+            if exclude_incomplete_composite and json.loads(r["manifest"] or "{}").get("schema_version") == 2 and not r["ready"]:
+                continue
             if undated and r["date"] is not None: continue
             if start and (r["date"] is None or r["date"] < start): continue
             if end and (r["date"] is None or r["date"] > end): continue
@@ -227,7 +244,7 @@ class Catalog:
         self.rebuild(semantic=mode != "text")
         tokens = self._tokens(query or "")
         with self._connect() as db:
-            recordings = self._filtered(db, filters)
+            recordings = self._filtered(db, filters, exclude_incomplete_composite=True)
             allowed = {r["recording_id"] for r in recordings}
             record_by_id = {r["recording_id"]: r for r in recordings}
             total_evidence = db.execute("SELECT count(*) FROM evidence").fetchone()[0]
@@ -294,12 +311,71 @@ class Catalog:
         for score,d,match_source in page:
             r=record_by_id.get(d["recording_id"],{})
             key=(d["recording_id"],d["evidence_id"],d["kind"])
+            manifest = json.loads(r.get("manifest") or "{}")
+            try: segment_provenance = json.loads(d.get("provenance") or "{}")
+            except (TypeError, ValueError): segment_provenance = {}
+            provenance = self._evidence_provenance(manifest, d["recording_id"], d["evidence_id"], d["kind"], segment_provenance)
             results.append({"recording_id":d["recording_id"],"title":r.get("title"),"date":r.get("date"),
                             "evidence_id":d["evidence_id"],"kind":d["kind"],"start":d["start"],"end":d["end"],
                             "text":d["text"],"score":score,"match_kind":match_source,
-                            "match_sources":["lexical","semantic"] if mode=="hybrid" and key in semantic_ranks and key in lexical_ranks else ["semantic"] if key in semantic_ranks else ["lexical"]})
+                            "match_sources":["lexical","semantic"] if mode=="hybrid" and key in semantic_ranks and key in lexical_ranks else ["semantic"] if key in semantic_ranks else ["lexical"],
+                            **provenance})
         if mode=="semantic" and not semantic["available"]:
             results=[]; ranked=[]
         return {"results":results,"total":len(ranked),"next_offset":offset+len(page) if offset+len(page)<len(ranked) else None,
                 "semantic":semantic,"mode":mode,"status":"ready" if semantic["available"] else "lexical_only_semantic_unavailable",
                 "coverage":{"indexed_recordings":len(recordings),"indexed_evidence":total_evidence,"truncated":False}}
+
+    def _evidence_provenance(self, manifest: dict, recording_id: str, evidence_id: str, kind: str, segment: dict | None = None) -> dict:
+        segment = segment or {}
+        parts = []
+        if manifest.get("schema_version") == 2:
+            package = self.root / "meetings" / recording_id
+            for ref in manifest.get("parts", []):
+                part_rel = Path(ref.get("directory", ""))
+                part_dir = package.joinpath(*part_rel.parts)
+                media = ref.get("media", {})
+                media_rel = media.get("path")
+                media_file = part_dir / media_rel if isinstance(media_rel, str) and not Path(media_rel).is_absolute() and ".." not in Path(media_rel).parts else None
+                media_root = part_dir / "media"
+                safe_part = (not part_rel.is_absolute() and ".." not in part_rel.parts and not part_dir.is_symlink() and
+                             part_dir.resolve().is_relative_to(package.resolve()))
+                safe_media = (media.get("present") and media_file is not None and safe_part and not media_root.is_symlink() and
+                              not media_file.is_symlink() and media_file.is_file() and
+                              media_file.resolve().is_relative_to(media_root.resolve()))
+                parts.append({"part_id": ref.get("part_id"), "offset_seconds": ref.get("offset_seconds"),
+                              "duration_seconds": ref.get("duration_seconds"),
+                              "media_path": f"{ref.get('directory')}/{media_rel}" if safe_media else None,
+                              "media_uri": media_file.resolve().as_uri() if safe_media else None})
+            if kind == "transcript":
+                allowed = {k: segment[k] for k in ("part_id", "local_start", "local_end", "global_start", "global_end", "media_path", "media_uri", "local_speaker", "speaker") if k in segment}
+                return {"scope": "part", "parts": parts, **allowed}
+            return {"scope": "recording", "parts": parts}
+        if kind == "transcript":
+            media = manifest.get("media", {})
+            media_path = media.get("path")
+            package = self.root / "meetings" / recording_id
+            media_rel = Path(media_path) if isinstance(media_path, str) else None
+            media_file = package.joinpath(*media_rel.parts) if media_rel and not media_rel.is_absolute() and ".." not in media_rel.parts else None
+            media_root = package / "media"
+            safe_media = (media.get("present") and media_file is not None and not media_root.is_symlink() and
+                          not media_file.is_symlink() and media_file.is_file() and media_file.resolve().is_relative_to(media_root.resolve()))
+            speaker = segment.get("speaker")
+            return {"scope": "part", "part_id": recording_id, "local_start": segment.get("start"),
+                    "local_end": segment.get("end"), "global_start": segment.get("start"),
+                    "global_end": segment.get("end"), "local_speaker": speaker, "speaker": speaker,
+                    "media_path": media_path if safe_media else None, "media_uri": media_file.resolve().as_uri() if safe_media else None,
+                    "parts": [{"part_id": recording_id, "offset_seconds": 0,
+                               "duration_seconds": media.get("duration_seconds"), "media_path": media_path if safe_media else None,
+                               "media_uri": media_file.resolve().as_uri() if safe_media else None}]}
+        media = manifest.get("media", {})
+        media_path = media.get("path")
+        package = self.root / "meetings" / recording_id
+        media_rel = Path(media_path) if isinstance(media_path, str) else None
+        media_file = package.joinpath(*media_rel.parts) if media_rel and not media_rel.is_absolute() and ".." not in media_rel.parts else None
+        media_root = package / "media"
+        safe_media = (media.get("present") and media_file is not None and not media_root.is_symlink() and
+                      not media_file.is_symlink() and media_file.is_file() and media_file.resolve().is_relative_to(media_root.resolve()))
+        return {"scope": "recording", "parts": [{"part_id": recording_id, "offset_seconds": 0,
+                "duration_seconds": media.get("duration_seconds"), "media_path": media_path if safe_media else None,
+                "media_uri": media_file.resolve().as_uri() if safe_media else None}]}

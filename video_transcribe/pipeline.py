@@ -62,11 +62,34 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
     from .models import StageUnavailable, run_stage
     options = dict(options or {})
     runtime_config=options.get("_runtime_config") or {}
-    config_values=runtime_config.get("values",runtime_config) if isinstance(runtime_config,dict) else {}
     frozen_config=bool(runtime_config)
+    config_values=(runtime_config.get("values",runtime_config) if isinstance(runtime_config,dict) else {}) if frozen_config else None
     config_file=options.get("config_file") if not frozen_config else None
     config = resolve_config(root, config_file, config_values)
     archive = RecordingArchive(config.root)
+    manifest = archive.get(recording_id)
+    if isinstance(manifest.get("parts"), list) and not runtime_config:
+        # A composite's child archives have their own roots, so freeze the
+        # parent archive's effective model/runtime configuration before
+        # delegating single-part work to them.
+        frozen_values = dict(config.values)
+        frozen_values.update(model_dir=str(config.model_dir), cache_dir=str(config.cache_dir),
+                             runtime_root=str(frozen_values.get("runtime_root") or config.cache_dir / "runtimes"))
+        runtime_config = {"config_file": str(config.config_file) if config.config_file else None,
+                          "values": frozen_values, "model_dir": str(config.model_dir),
+                          "cache_dir": str(config.cache_dir), "model_config": dict(config.values)}
+        options["_runtime_config"] = runtime_config
+    options.setdefault("_preparation_cache_root", str(config.root))
+    # Composite recordings keep each source in a nested archive. Running the
+    # normal single-recording pipeline there gives every part its own durable
+    # checkpoints and preserves the existing cancellation/CPU-consent rules.
+    if isinstance(manifest.get("parts"), list):
+        return _prepare_composite(archive, recording_id, options, progress, cancelled,
+                                  stage_runner=stage_runner, media_ops=media_ops)
+    # A previous private preparation may already hold compatible completed
+    # work. Copy its package outputs/checkpoints before deciding what to run.
+    from .preparation import reuse_staged_part
+    reuse_staged_part(config, manifest.get("source", {}).get("sha256"), archive, recording_id, options)
     manifest = archive.get(recording_id)
     folder = archive.directory(recording_id)
     rel = manifest.get("media", {}).get("path")
@@ -78,7 +101,7 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
     source_sha = str(manifest.get("source", {}).get("sha256") or "")
     if not source_sha:
         raise PipelineFailure("source", {"code":"source_identity_missing","details":"Manifest has no immutable source SHA-256 identity."})
-    shared = {k:v for k,v in options.items() if k not in {"cpu_approved_stages","test_only","_runtime_config","reprocess","_frozen_model_config"}}
+    shared = {k:v for k,v in options.items() if k not in {"cpu_approved_stages","test_only","_runtime_config","reprocess","_frozen_model_config","_preparation_cache_root"}}
     config_bytes = b""
     frozen_model_config=options.get("_frozen_model_config") or (runtime_config.get("model_config") if isinstance(runtime_config,dict) else None)
     config_path = None if frozen_model_config else options.get("model_config") or config.config_file
@@ -246,7 +269,108 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
         audio_path.unlink()
     catalog = _catalog(config)
     catalog.rebuild()
+    from .preparation import register_prepared_part
+    register_prepared_part(options.get("_preparation_cache_root") or config.root,
+                           archive.root, recording_id, options)
     current = archive.get(recording_id)
     return {"recording_id": recording_id, "status": "awaiting_summary", "manifest": current,
             "execution": execution, "frames": frames_result, "media": compressed,
             "transcript_revision": current.get("transcript_revision"), "summary_status": "pending"}
+
+
+def _prepare_composite(archive, recording_id, options, progress, cancelled, *, stage_runner=None, media_ops=None):
+    """Prepare composite parts in order, persisting progress on the parent."""
+    from . import media
+    from .models import StageUnavailable, run_stage
+    manifest = archive.get(recording_id)
+    parts = [dict(part) for part in manifest.get("parts", [])]
+    if len(parts) < 2:
+        raise PipelineFailure("parts", {"code": "invalid_composite", "details": "A composite requires at least two parts."})
+    emit = progress or (lambda _event: None)
+    check_cancel = cancelled or (lambda: False)
+    nested = archive.part_archive(recording_id)
+    def save_parts(updated):
+        archive.update(recording_id, parts=updated)
+    # Keep one options fingerprint across all parts; existing part checkpoints
+    # decide whether a compatible stage can be reused.
+    for index, part in enumerate(parts):
+        parts = [dict(item) for item in archive.get(recording_id).get("parts", [])]
+        part = dict(parts[index])
+        part_id = part.get("part_id")
+        if not part_id:
+            raise PipelineFailure("parts", {"code": "invalid_composite", "details": "A composite part has no part_id."})
+        if check_cancel():
+            part["status"] = "cancelled"
+            parts[index] = part
+            save_parts(parts)
+            raise PipelineFailure("cancelled", {"code": "cancelled", "details": "Job cancellation requested.", "part_id": part_id})
+        part_manifest = nested.get(part_id)
+        from .preparation import reuse_staged_part
+        reuse_staged_part(options.get("_preparation_cache_root") or nested.root,
+                          part_manifest.get("source", {}).get("sha256"), nested,
+                          part_id, options)
+        # A part already processed with these options is recognized by the
+        # normal pipeline fingerprint and returns without rerunning stages.
+        part["status"] = "active"
+        parts[index] = part
+        save_parts(parts)
+        def part_progress(event, *, _part_id=part_id):
+            emit({**event, "part_id": _part_id, "part_index": index + 1, "part_count": len(parts)})
+            current_parts = [dict(item) for item in archive.get(recording_id).get("parts", [])]
+            for item in current_parts:
+                if item.get("part_id") == _part_id:
+                    item["stages"] = dict(nested.get(_part_id).get("stages", {}))
+                    item["status"] = "active"
+            save_parts(current_parts)
+        try:
+            result = prepare_recording(nested.root, part_id, options, part_progress, check_cancel,
+                                       stage_runner=stage_runner, media_ops=media_ops)
+        except Exception as exc:
+            current_parts = [dict(item) for item in archive.get(recording_id).get("parts", [])]
+            for item in current_parts:
+                if item.get("part_id") == part_id:
+                    item["stages"] = dict(nested.get(part_id).get("stages", {}))
+                    item["status"] = "cancelled" if isinstance(exc, PipelineFailure) and exc.error.get("code") == "cancelled" else "failed"
+                    item["error"] = ({"code": exc.error.get("code"), "details": str(exc)}
+                                      if isinstance(exc, PipelineFailure) else {"code": "part_failed", "details": str(exc)})
+            archive.update(recording_id, parts=current_parts)
+            raise
+        current_parts = [dict(item) for item in archive.get(recording_id).get("parts", [])]
+        for item in current_parts:
+            if item.get("part_id") == part_id:
+                item["stages"] = dict(result.get("manifest", {}).get("stages", nested.get(part_id).get("stages", {})))
+                item["status"] = "ready"
+                item.pop("error", None)
+        save_parts(current_parts)
+        emit({"phase": "part_complete", "status": "ready", "part_id": part_id,
+              "part_index": index + 1, "part_count": len(parts)})
+    if check_cancel():
+        raise PipelineFailure("cancelled", {"code": "cancelled", "details": "Job cancellation requested."})
+    signature_data = []
+    for part in archive.get(recording_id).get("parts", []):
+        part_manifest = nested.get(part["part_id"])
+        signature_data.append({"part_id": part["part_id"],
+                               "source_sha256": part_manifest.get("source", {}).get("sha256"),
+                               "pipeline": part_manifest.get("stages", {}).get("pipeline", {}).get("fingerprint"),
+                               "transcript_revision": part_manifest.get("transcript_revision"),
+                               "duration_seconds": part_manifest.get("media", {}).get("duration_seconds")})
+    assembly_signature = hashlib.sha256(json.dumps(signature_data, sort_keys=True, default=str).encode()).hexdigest()
+    current = archive.get(recording_id)
+    saved_assembly = current.get("stages", {}).get("composite_assembly", {})
+    if (saved_assembly.get("fingerprint") == assembly_signature and
+            current.get("stages", {}).get("transcript", {}).get("status") in {"ready", "empty"}):
+        return {"recording_id": recording_id, "status": "awaiting_summary", "manifest": current,
+                "transcript_revision": current.get("transcript_revision"),
+                "summary_status": current.get("stages", {}).get("summary", {}).get("status", "pending"),
+                "parts": [{"part_id": item.get("part_id"), "status": item.get("status")} for item in parts],
+                "reused_completed_pipeline": True}
+    assembled = archive.assemble_parts(recording_id)
+    stages = dict(assembled.get("stages", {}))
+    stages.update({"summary": {"status": "pending"}, "pipeline": {"status": "awaiting_summary"},
+                   "media": {"status": "ready"}, "job": {"status": "awaiting_summary"},
+                   "composite_assembly": {"status": "ready", "fingerprint": assembly_signature}})
+    assembled = archive.update(recording_id, stages=stages)
+    _catalog(resolve_config(archive.root)).rebuild()
+    return {"recording_id": recording_id, "status": "awaiting_summary", "manifest": assembled,
+            "transcript_revision": assembled.get("transcript_revision"), "summary_status": "pending",
+            "parts": [{"part_id": item.get("part_id"), "status": item.get("status")} for item in parts]}
