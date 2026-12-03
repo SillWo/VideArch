@@ -148,6 +148,42 @@ def test_coordinator_uses_runtime_entry_and_scrubs_host_python_paths(tmp_path,mo
     assert "PYTHONHOME" not in observed["env"]
 
 
+@pytest.mark.parametrize("child_state", ["running", "idle"])
+def test_parent_launch_update_preserves_fast_child_coordinator_state(tmp_path,monkeypatch,child_state):
+    import video_transcribe.processes as process_module
+    manager=JobManager(tmp_path/"archive",{"test_worker_adapter":"test_agent_jobs:trusted_worker"})
+    manager.submit("fast-child",{},start_worker=False)
+    child_pid=os.getpid()+1
+    child_pid_created=123.0
+    child_mode="windows_shell_parent" if os.name=="nt" else "posix_new_session"
+
+    def fast_spawn(args,*,cwd,env):
+        with manager._db() as db:
+            coordinator=db.execute("SELECT * FROM coordinator WHERE id=1").fetchone()
+            assert coordinator["state"]=="launching"
+            assert coordinator["launch_mode"]==child_mode
+            db.execute("UPDATE coordinator SET state=?,pid=?,pid_created=?,heartbeat=?,launch_mode=? WHERE id=1",
+                       (child_state,child_pid if child_state=="running" else None,
+                        child_pid_created if child_state=="running" else None,
+                        "child-heartbeat",child_mode))
+        return process_module.WorkerProcess(child_pid,child_mode)
+
+    monkeypatch.setattr(process_module,"spawn_worker",fast_spawn)
+    manager._ensure_worker()
+
+    with manager._db() as db:
+        coordinator=db.execute("SELECT * FROM coordinator WHERE id=1").fetchone()
+    assert coordinator["state"]==child_state
+    assert coordinator["launch_mode"]==child_mode
+    assert coordinator["heartbeat"]=="child-heartbeat"
+    if child_state=="running":
+        assert coordinator["pid"]==child_pid
+        assert coordinator["pid_created"]==child_pid_created
+    else:
+        assert coordinator["pid"] is None
+        assert coordinator["pid_created"] is None
+
+
 def test_cancel_waiting_cpu_clears_active_manifest_markers_for_media_delete(tmp_path):
     from video_transcribe.archive import RecordingArchive
     root=tmp_path/"archive"; source=tmp_path/"call.wav"; source.write_bytes(b"audio")

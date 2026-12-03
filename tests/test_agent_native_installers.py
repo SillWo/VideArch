@@ -296,8 +296,13 @@ def _linux_test_env(
         + str(states["encoders"])
         + '";; esac; done; exit 0',
     )
+    _fake_executable(
+        bindir / "sudo",
+        'printf "%s\\n" "$*" >> "$VT_TEST_SUDO_LOG"\nexec "$@"',
+    )
     env = os.environ.copy()
     env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["VT_TEST_SUDO_LOG"] = str(tmp_path / "sudo calls")
     return shell, env, bootstrap_log
 
 
@@ -317,6 +322,8 @@ def test_bash_installs_missing_python_then_bootstraps(tmp_path: Path) -> None:
     assert report["reused"] == ["ffmpeg"]
     assert bootstrap_log.is_file()
     assert "--install" in bootstrap_log.read_text(encoding="utf-8")
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        assert "apt-get update" in Path(env["VT_TEST_SUDO_LOG"]).read_text(encoding="utf-8")
 
 
 @pytest.mark.skipif(os.name != "posix" or not Path("/etc/os-release").is_file(), reason="Linux package manager simulation")
@@ -331,6 +338,8 @@ def test_bash_installs_ffmpeg_when_ffprobe_is_missing(tmp_path: Path) -> None:
     assert report["installed"] == ["ffmpeg"]
     assert report["reused"] == ["python"]
     assert bootstrap_log.is_file()
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        assert "apt-get install" in Path(env["VT_TEST_SUDO_LOG"]).read_text(encoding="utf-8")
 
 
 @pytest.mark.skipif(os.name != "posix" or not Path("/etc/os-release").is_file(), reason="Linux package manager simulation")
@@ -343,6 +352,8 @@ def test_bash_package_manager_failure_never_bootstraps(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert "could not install" in result.stderr
     assert not bootstrap_log.exists()
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        assert "apt-get install" in Path(env["VT_TEST_SUDO_LOG"]).read_text(encoding="utf-8")
 
 
 @pytest.mark.skipif(os.name != "posix" or not Path("/etc/os-release").is_file(), reason="Linux package manager simulation")

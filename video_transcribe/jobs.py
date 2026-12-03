@@ -180,6 +180,9 @@ class JobManager:
         return self.get(job_id)
 
     def _ensure_worker(self):
+        launch_pid = os.getpid()
+        launch_pid_created = _process_created(launch_pid)
+        intended_launch_mode = "windows_shell_parent" if os.name == "nt" else "posix_new_session"
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             coordinator = db.execute("SELECT * FROM coordinator WHERE id=1").fetchone()
@@ -189,8 +192,8 @@ class JobManager:
                 try: age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(coordinator["heartbeat"])).total_seconds()
                 except ValueError: age = 999
                 if age < 15: return
-            db.execute("UPDATE coordinator SET state='launching',pid=?,pid_created=?,heartbeat=?,launch_mode='launching' WHERE id=1",
-                       (os.getpid(), _process_created(os.getpid()), _now()))
+            db.execute("UPDATE coordinator SET state='launching',pid=?,pid_created=?,heartbeat=?,launch_mode=? WHERE id=1",
+                       (launch_pid, launch_pid_created, _now(), intended_launch_mode))
         package_root = Path(__file__).resolve().parents[1]
         from utils.runtime_entry import isolated_env, runtime_command
         env = isolated_env()
@@ -209,8 +212,10 @@ class JobManager:
                 db.execute("UPDATE jobs SET state='failed',error=?,updated_at=?,pid=NULL,pid_created=NULL WHERE state='queued'",(_json(details),_now()))
             raise RuntimeError(f"Detached worker could not start: {details['details']}. Worker log: {log_path}") from exc
         with self._db() as db:
-            db.execute("UPDATE coordinator SET state='launching',pid=?,pid_created=?,heartbeat=?,launch_mode=? WHERE id=1",
-                       (child.pid, _process_created(child.pid), _now(), child.launch_mode))
+            db.execute("UPDATE coordinator SET state='launching',pid=?,pid_created=?,heartbeat=?,launch_mode=? "
+                       "WHERE id=1 AND state='launching' AND pid=? AND pid_created IS ?",
+                       (child.pid, _process_created(child.pid), _now(), child.launch_mode,
+                        launch_pid, launch_pid_created))
 
     def get(self, job_id):
         self._reclaim_dead()

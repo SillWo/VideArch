@@ -80,7 +80,7 @@ def test_project_metadata_declares_portable_minimal_runtime() -> None:
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = metadata["project"]
     assert project["name"] == "video-transcribe-agent"
-    assert project["version"] == "0.3.1"
+    assert project["version"] == "0.3.2"
     assert project["requires-python"] == ">=3.12"
     assert project["scripts"]["video-transcribe"] == "video_transcribe.cli:main"
     dependencies = "\n".join(project["dependencies"]).lower()
@@ -93,7 +93,7 @@ def test_project_metadata_declares_portable_minimal_runtime() -> None:
 def test_plugin_manifests_match_official_schemas_and_marketplace_paths() -> None:
     manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     mcp = json.loads((PLUGIN / "mcp.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "0.3.1"
+    assert manifest["version"] == "0.3.2"
     _validate_official(manifest, SCHEMA_PLUGIN)
     _validate_official(mcp, SCHEMA_MCP)
     server = mcp["mcpServers"]["video-transcribe"]
@@ -520,7 +520,7 @@ def test_version_and_native_installers_are_packaged() -> None:
 
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     plugin = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == plugin["version"] == "0.3.1"
+    assert metadata["project"]["version"] == plugin["version"] == "0.3.2"
     native_files = {"install.ps1", "install.sh"}
     assert native_files.issubset({path.name for path in PLUGIN.iterdir() if path.is_file()})
     # The plugin builder copies the complete plugin tree into its ZIP package.
