@@ -5,9 +5,9 @@ description: Prepare supplied audio or video files for the archive, including or
 
 # Add recordings
 
-Use the archive tools to inspect, prepare and read supplied media. Before any archive data tool, use `$setup-archive` to resolve the trusted project or personal context and ensure it is ready. Carry its `archive_root` into every archive call, including inspection, staging, preparation, reading and deletion.
+Use the archive tools to inspect, prepare and read supplied media. Before any archive data tool, use [the VideArch setup workflow](../setup-archive/SKILL.md) to resolve trusted project or personal context and ensure it is ready. Setup and recovery return to this recording task. Reply in the user's language and do not make the user type tool names. Carry its `archive_root` into every archive call, including inspection, staging, preparation, reading and deletion.
 
-If MCP is unavailable or its handshake times out, follow the prerequisite check and native-installer recovery in `$setup-archive` before retrying. Do not ask the user to run the old Python bootstrap command.
+If MCP is unavailable or its handshake times out, follow the prerequisite check and native-installer recovery in [the VideArch setup workflow](../setup-archive/SKILL.md) before retrying. Do not ask the user to run the old Python bootstrap command.
 
 ## Choose files and parts
 
@@ -20,7 +20,7 @@ If MCP is unavailable or its handshake times out, follow the prerequisite check 
 
 ## Prepare, summarize and answer
 
-Poll each returned `job_id` with `job_status` until its technical stages finish or need user input. Check status before restarting after interruption and use `resume_job` only for unfinished work. Completed compatible stages are reused. GPU is the default for inference. If a stage requires CPU approval, explain the stage and wait for explicit consent before `approve_cpu_fallback`. Missing weights or runtime are setup failures, not permission to change models or use CPU. Use `$setup-archive` for model setup and its consent and reporting rules.
+Poll each returned `job_id` with `job_status` until its technical stages finish or need user input. Check status before restarting after interruption and use `resume_job` only for unfinished work. Completed compatible stages are reused. GPU is the default for inference. If a stage requires CPU approval, explain the stage and wait for explicit consent before `approve_cpu_fallback`. Missing weights or runtime are setup failures, not permission to change models or use CPU. Use [the VideArch setup workflow](../setup-archive/SKILL.md) for model setup and its consent and reporting rules.
 
 Every part owns its retained transcript, compact media, frames and processing state. The composite navigation summary must cover every part. The composite timeline concatenates complete parts in order, preserves their full durations, and adds neither gaps nor overlap trimming. Speaker labels are local to each part; do not infer identity across parts. Cite both the part-local time and composite time, and identify the exact media part supporting each claim.
 

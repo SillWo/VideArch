@@ -8,15 +8,43 @@ unversioned `python` command, FFmpeg/ffprobe and the encoders used by media
 compression. Explicit installation uses WinGet on Windows or apt/dnf/pacman on
 supported Linux distributions; it reuses healthy dependencies and stops on a
 package-manager or permission failure. It does not add third-party OS repositories.
-`-Check` / `--check` only reports readiness. Missing prerequisites may require
-administrator approval in the user's terminal. Restart Codex after installing
-system dependencies so its process receives the package manager's PATH changes.
+`-Check` / `--check` only reports readiness. Its report includes the detected
+Python version, not an interpreter path; resolve an available supported `python`
+command (or, on Windows, `py -3.13` / `py -3.12`) separately before a read-only
+`server.py --check`. Missing prerequisites may require administrator approval in
+the user's terminal. Restart Codex after system packages or PATH change so its
+process receives the updated environment; ordinary archive binding does not
+require a restart.
 
-The native installer then invokes the existing Python bootstrap. The launcher
+The native installer then invokes the existing Python bootstrap. Installation
+success alone does not mean the contextual archive is ready. The launcher
 persists working media-tool paths and restores them in its child environment.
 `preparation_ready` includes media-tool usability; archive reading still does not
 require FFmpeg or inference assets. Neither installation nor MCP startup downloads
 model weights.
+
+VideArch's plugin manifest declares `setup-archive` as the host onboarding
+action. When the user runs setup, the skill configures the current project;
+otherwise the user can ask to set up VideArch for that project. Its local stdio server must run on the computer that holds
+the archive. A surface without local terminal and file access cannot run it;
+suggest a local desktop chat with the plugin rather than promising web, mobile,
+or cloud access. macOS installation is not qualified; do not run the Linux
+installer there or claim supported installation.
+
+Resolve the installed plugin directory relative to the loaded setup skill, verify
+the plugin identity and installer/server files, and execute only that installed
+copy. Run native read-only checks before Python when MCP is unavailable. An
+explicit install/configure request authorizes the ordinary native installer;
+for incidental discovery of missing system packages, explain the concrete plan
+and ask once. Keep model downloads, CPU fallback, and destructive actions under
+their separate explicit-consent rules. Reconnect in a new chat only if tools
+remain unavailable; use the installer report's `installed` field to distinguish
+new system changes from reused dependencies (Windows also reports `python_path`).
+Restart the app only after PATH/system-package changes or when reconnect did not
+restore tools. Make one verified recovery pass, then
+report the concrete next step instead of looping. Preserve job IDs and check
+job status before resuming after interruption. Never include secrets,
+configuration contents, or transcript text in diagnostics.
 
 Model planning reports each profile's name, purpose, canonical selector and chosen
 ASR profile. Explicit preparation adds `setup_action`, `assets_downloaded` and

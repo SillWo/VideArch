@@ -36,3 +36,9 @@
 При отдельной read-only сверке wheel 0.3.2 все его 38 Python-модулей совпали побайтово с соответствующими исходниками; файлы не извлекались поверх checkout. Для 0.4.0 serial build создал четыре файла в `dist/0.4.0`; все три контрольные суммы из `SHA256SUMS` прошли проверку. Final wheel содержит 40 Python-модулей, каждый побайтово совпадает с исходником; wheel внутри plugin ZIP идентичен standalone wheel. Файлы plugin ZIP совпадают с вложенной копией плагина в marketplace ZIP, а package/plugin metadata указывают версию 0.4.0.
 
 CI 0.4.0 успешно прошёл на [Windows и Ubuntu](https://github.com/SillWo/VideArch/actions/runs/47171714130). Windows: **330 passed, 5 skipped**, 56.42 секунды; пропущены необязательный Torch export и четыре Linux-only симуляции установщика пакетов. Ubuntu: **331 passed, 4 skipped**, 54.06 секунды; пропущены Torch export и три Windows-only проверки. Symlink-тесты прошли на обоих runners. Эти CI результаты не включают реальное GPU inference или квалификацию нативной установки системных пакетов.
+
+## Локальная проверка Windows: 0.4.1
+
+На Windows с Python 3.13 команда `.venv/Scripts/python -m pytest -q -rs` завершилась успешно: **328 passed, 7 skipped**, 179.99 секунды. Пропущены необязательный Torch export, четыре симуляции менеджеров Linux-пакетов и два случая, требующих symlink-привилегий.
+
+Прогон включал упаковку и проверку onboarding target внутри ZIP, установку и CLI вне source checkout, а также реальный stdio MCP-чтение сохранённой стенограммы без model assets. UI onboarding, GPU inference и реальная установка недостающих системных зависимостей этим прогоном не проверялись.

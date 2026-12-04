@@ -80,7 +80,7 @@ def test_project_metadata_declares_portable_minimal_runtime() -> None:
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = metadata["project"]
     assert project["name"] == "video-transcribe-agent"
-    assert project["version"] == "0.4.0"
+    assert project["version"] == "0.4.1"
     assert project["requires-python"] == ">=3.12"
     assert project["scripts"]["video-transcribe"] == "video_transcribe.cli:main"
     dependencies = "\n".join(project["dependencies"]).lower()
@@ -93,7 +93,10 @@ def test_project_metadata_declares_portable_minimal_runtime() -> None:
 def test_plugin_manifests_match_official_schemas_and_marketplace_paths() -> None:
     manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     mcp = json.loads((PLUGIN / "mcp.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "0.4.0"
+    assert manifest["version"] == "0.4.1"
+    onboarding = manifest["extensions"]["com.openai"]["onboardingSkill"]
+    assert onboarding.startswith("./") and ".." not in onboarding.split("/")
+    assert (PLUGIN / onboarding[2:]).is_file()
     _validate_official(manifest, SCHEMA_PLUGIN)
     _validate_official(mcp, SCHEMA_MCP)
     server = mcp["mcpServers"]["video-transcribe"]
@@ -123,6 +126,12 @@ def test_plugin_build_is_a_complete_root_installable_zip(tmp_path: Path) -> None
         assert len(wheels) == 1
         assert not any(name.startswith("video-transcribe/") for name in names)
         bundled_manifest = json.loads(package.read("plugin.json"))
+        onboarding = bundled_manifest["extensions"]["com.openai"]["onboardingSkill"]
+        onboarding_path = onboarding.removeprefix("./")
+        assert onboarding.startswith("./")
+        assert ".." not in onboarding_path.split("/")
+        assert onboarding_path in names
+        assert onboarding_path == "skills/setup-archive/SKILL.md"
         _validate_official(bundled_manifest, SCHEMA_PLUGIN)
         _validate_official(json.loads(package.read("mcp.json")), SCHEMA_MCP)
         with zipfile.ZipFile(package.open(wheels[0])) as wheel:
@@ -522,7 +531,7 @@ def test_version_and_native_installers_are_packaged() -> None:
 
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     plugin = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == plugin["version"] == "0.4.0"
+    assert metadata["project"]["version"] == plugin["version"] == "0.4.1"
     native_files = {"install.ps1", "install.sh"}
     assert native_files.issubset({path.name for path in PLUGIN.iterdir() if path.is_file()})
     # The plugin builder copies the complete plugin tree into its ZIP package.
