@@ -150,7 +150,7 @@ def _call_adapter(profile, stage, source, workdir, options, input_data, progress
         raise
     except Exception as exc:
         legacy_code = getattr(exc, "code", None)
-        if legacy_code in {"model_unavailable", "dependency_missing", "configuration_invalid", "model_download_failed"}:
+        if legacy_code in {"model_unavailable", "dependency_missing", "configuration_invalid", "model_download_failed", "diarization_failed", "cancelled"}:
             code, approval = legacy_code, False
         elif isinstance(exc, (ImportError, ModuleNotFoundError)):
             code, approval = "dependency_missing", False

@@ -43,9 +43,11 @@ def test_cpu_approval_is_stage_specific_and_persisted(tmp_path,monkeypatch):
     monkeypatch.setattr(manager,"_ensure_worker",lambda:None)
     approved=manager.approve_cpu(job["job_id"],"diarization",True)
     assert approved["state"]=="queued" and approved["cpu_approved"]==["diarization"]
-    with manager._db() as db: db.execute("UPDATE jobs SET state='awaiting_cpu_approval',stage='asr' WHERE job_id=?",(job["job_id"],))
+    with manager._db() as db: db.execute("UPDATE jobs SET state='awaiting_cpu_approval',stage='asr',error=? WHERE job_id=?",(json.dumps({"code":"gpu_unavailable","details":"GPU failed"}),job["job_id"]))
     denied=manager.approve_cpu(job["job_id"],"asr",False)
     assert denied["state"]=="failed" and denied["error"]["code"]=="cpu_fallback_denied"
+    assert denied["error"]["cause"]["code"]=="gpu_unavailable"
+    assert "not approved" in denied["error"]["details"]
 
 
 def test_detached_worker_continues_after_submitter_process_exits(tmp_path):

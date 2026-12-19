@@ -15,7 +15,7 @@ from .config import resolve_config
 from .jobs import JobManager
 from .setup import ArchiveSetup
 from .preparation import (find_active_preparation, inspect_media_files, prepare_media_files,
-                          read_prepared_transcript, reuse_staged_part, _sha256)
+                          read_prepared_transcript, reuse_staged_part)
 
 
 def _catalog(config):
@@ -183,10 +183,50 @@ def create_server(root=None, config_file=None, contextual:bool=False):
         current_config=selected_config(archive_root)
         return dump(prepare_media_files(current_config,paths,options))
 
-    @server.tool(name="read_prepared_transcript", description="Read paginated transcript evidence from a private preparation archive.", annotations=read_annotations)
-    def read_prepared_transcript_tool(preparation_id:str,part_id:str|None=None,start:float|None=None,end:float|None=None,limit:int=100,offset:int=0,archive_root:str|None=None) -> str:
-        current_config=selected_config(archive_root)
-        return dump(read_prepared_transcript(current_config,preparation_id,part_id,start,end,min(max(0,limit),500),offset))
+    @server.tool(
+        name="read_prepared_transcript",
+        description="Read paginated transcript evidence from a private preparation archive.",
+        annotations=read_annotations,
+    )
+    def read_prepared_transcript_tool(
+        preparation_id: str,
+        part_id: str | None = None,
+        start: float | None = None,
+        end: float | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        archive_root: str | None = None,
+        view: str = "legacy",
+        evidence_id: str | None = None,
+        context: int = 0,
+        expected_revision: int | None = None,
+    ) -> str:
+        current_config = selected_config(archive_root)
+        extra = {
+            "view": view,
+            "evidence_id": evidence_id,
+            "context": context,
+            "expected_revision": expected_revision,
+        }
+        return dump(
+            read_prepared_transcript(
+                current_config,
+                preparation_id,
+                part_id,
+                start,
+                end,
+                min(max(0, limit), 500),
+                offset,
+                **(
+                    extra
+                    if view != "legacy"
+                    or evidence_id
+                    or context
+                    or expected_revision is not None
+                    else {}
+                ),
+            )
+        )
 
     @server.tool(description="Cancel a queued or running durable job.", annotations=write_annotations)
     def cancel_job(job_id:str,archive_root:str|None=None) -> str:
@@ -204,10 +244,37 @@ def create_server(root=None, config_file=None, contextual:bool=False):
     def job_status(job_id:str,archive_root:str|None=None) -> str:
         return dump(scoped(archive_root)[3].get(job_id))
 
-    @server.tool(description="Read a bounded timestamp range of transcript evidence. Continue with next_offset.", annotations=read_annotations)
-    def read_transcript(recording_id:str,start:float|None=None,end:float|None=None,limit:int=100,offset:int=0,archive_root:str|None=None) -> str:
-        current_archive=scoped(archive_root)[1]
-        return dump(_read_transcript(current_archive,recording_id,start,end,min(max(0,limit),500),offset))
+    @server.tool(
+        description="Read transcript evidence. Use view=compact for word times, detailed for decisions, evidence_id and context for linked turns. Pass expected_revision across pages and follow next_offset.",
+        annotations=read_annotations,
+    )
+    def read_transcript(
+        recording_id: str,
+        start: float | None = None,
+        end: float | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        archive_root: str | None = None,
+        view: str = "legacy",
+        evidence_id: str | None = None,
+        context: int = 0,
+        expected_revision: int | None = None,
+    ) -> str:
+        current_archive = scoped(archive_root)[1]
+        return dump(
+            _read_transcript(
+                current_archive,
+                recording_id,
+                start,
+                end,
+                min(max(0, limit), 500),
+                offset,
+                view=view,
+                evidence_id=evidence_id,
+                context=context,
+                expected_revision=expected_revision,
+            )
+        )
 
     @server.tool(description="Return bounded stored JPEG frames with optional safe native-pixel crop. Images are attached as JPEG content blocks.", annotations=read_annotations, structured_output=False)
     def get_frames(recording_id:str,start:float=0,end:float|None=None,limit:int=8,offset:int=0,crop:list[int]|None=None,archive_root:str|None=None) -> list[Any]:

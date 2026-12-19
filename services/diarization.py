@@ -33,7 +33,7 @@ def run_diarization(wav_path, requested_device="auto") -> dict:
         return result
 
 
-def _run_diarization_device(wav_path, device: dict, resolve_model) -> dict:
+def _run_diarization_device(wav_path, device: dict, resolve_model, cancelled=None) -> dict:
     model_path = Path(resolve_model())
     info = Path(device["executable"])
     if not info.is_file():
@@ -52,8 +52,28 @@ def _run_diarization_device(wav_path, device: dict, resolve_model) -> dict:
     env = os.environ.copy()
     env["NO_COLOR"] = "1"
     try:
-        completed = subprocess.run(command, cwd=str(APP_ROOT), capture_output=True, text=True,
-                                   encoding="utf-8", errors="replace", env=env)
+        if cancelled is None:
+            completed = subprocess.run(command, cwd=str(APP_ROOT), capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace", env=env)
+        else:
+            process = subprocess.Popen(command, cwd=str(APP_ROOT), stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                       errors="replace", env=env)
+            while True:
+                if cancelled():
+                    process.terminate()
+                    try:
+                        stdout, stderr = process.communicate(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        stdout, stderr = process.communicate()
+                    raise TaskFailure("Diarization cancelled.", "cancelled", stage="diarization")
+                try:
+                    stdout, stderr = process.communicate(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            completed = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
         log = f"{completed.stdout or ''}\n{completed.stderr or ''}".strip()
         if completed.returncode:
             if is_out_of_memory_error(log):

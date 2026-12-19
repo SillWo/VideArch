@@ -97,6 +97,13 @@ def transcript_is_ready(manifest: dict) -> bool:
 def technical_pipeline_is_ready(manifest: dict) -> bool:
     """Whether all technical outputs exist and the agent summary may be written."""
     stages = manifest.get("stages", {})
+    terminology = stages.get("terminology")
+    if isinstance(terminology, dict):
+        if terminology.get("status") != "ready":
+            return False
+        if ("transcript_revision" in terminology and
+                terminology.get("transcript_revision") != manifest.get("transcript_revision")):
+            return False
     if stages.get("transcript", {}).get("status") not in {"ready", "empty"}:
         return False
     if stages.get("pipeline", {}).get("status") not in {"awaiting_summary", "ready"}:
@@ -275,7 +282,7 @@ class RecordingArchive:
             raise ValueError("Recording is not composite")
         return RecordingArchive(self.directory(recording_id) / "parts")
 
-    def assemble_parts(self, recording_id: str) -> dict:
+    def assemble_parts(self, recording_id: str, *, execution: dict | None = None) -> dict:
         """Combine completed part transcripts on a continuous global timeline."""
         with _lock(self.root):
             manifest = self.get(recording_id)
@@ -319,15 +326,34 @@ class RecordingArchive:
                     local_start, local_end = seg.get("start"), seg.get("end")
                     speaker = seg.get("speaker")
                     item = dict(seg)
-                    item.update({"id": f"{ref['part_id']}:{seg.get('id', '')}", "part_id": ref["part_id"], "local_start": local_start, "local_end": local_end,
-                                 "global_start": offset + local_start if isinstance(local_start, (int,float)) else None,
-                                 "global_end": offset + local_end if isinstance(local_end, (int,float)) else None,
-                                 "start": offset + local_start if isinstance(local_start, (int,float)) else None,
-                                 "end": offset + local_end if isinstance(local_end, (int,float)) else None,
-                                 "speaker": f"{ref['part_id']}:{speaker}" if speaker else None,
-                                 "local_speaker": speaker,
+                    meeting_scope = seg.get("speaker_scope") == "meeting"
+                    global_start = seg.get("global_start", offset + local_start if isinstance(local_start, (int,float)) else None)
+                    global_end = seg.get("global_end", offset + local_end if isinstance(local_end, (int,float)) else None)
+                    item.update({"id": (str(seg.get("id", "")) if meeting_scope else f"{ref['part_id']}:{seg.get('id', '')}"), "part_id": ref["part_id"], "local_start": local_start, "local_end": local_end,
+                                 "global_start": global_start,
+                                 "global_end": global_end,
+                                 "start": global_start,
+                                 "end": global_end,
+                                 "speaker": speaker if meeting_scope else (f"{ref['part_id']}:{speaker}" if speaker else None),
                                  "media_path": composite_media_path,
                                  "media_uri": media_uri})
+                    if not meeting_scope:
+                        item["local_speaker"] = speaker
+                    words = seg.get("words")
+                    if meeting_scope and isinstance(words, list):
+                        projected = []
+                        for word in words:
+                            w = dict(word)
+                            a, b = w.get("start"), w.get("end")
+                            if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                                # Meeting-wide projection may already carry the full
+                                # word interval and local media spans (including a seam).
+                                ga = w.get("global_start", offset + a)
+                                gb = w.get("global_end", offset + b)
+                                w.update(local_start=w.get("local_start", a), local_end=w.get("local_end", b), global_start=ga, global_end=gb)
+                                w["start"], w["end"] = ga, gb
+                            projected.append(w)
+                        item["words"] = projected
                     all_segments.append(item)
                 frames_data = _read(part_dir / "frames.json", {"frames": []})
                 for frame in frames_data.get("frames", []):
@@ -349,14 +375,14 @@ class RecordingArchive:
             folder = self.directory(recording_id)
             manifest["parts"] = updated_refs
             manifest["media"]["parts"] = updated_refs
-            signature_value = {"parts": [{"part_id": ref["part_id"], "transcript_revision": pa.get(ref["part_id"]).get("transcript_revision"),
+            signature_value = {"execution": execution, "parts": [{"part_id": ref["part_id"], "transcript_revision": pa.get(ref["part_id"]).get("transcript_revision"),
                                            "source_sha256": ref.get("source", {}).get("sha256"), "media_path": ref.get("media", {}).get("path"),
                                            "duration_seconds": ref.get("duration_seconds")} for ref in updated_refs],
                                "segments": all_segments, "frames": all_frames}
             assembly_signature = hashlib.sha256(json.dumps(signature_value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
             old_transcript = _read(folder / "transcript.json", {})
             old_frames = _read(folder / "frames.json", {"frames": []})
-            if (manifest.get("assembly_signature") == assembly_signature and old_transcript.get("segments") == all_segments and
+            if (manifest.get("assembly_signature") == assembly_signature and old_transcript.get("segments") == all_segments and old_transcript.get("execution") == execution and
                     old_frames.get("frames", []) == all_frames):
                 return manifest
             manifest["assembly_signature"] = assembly_signature
@@ -365,7 +391,16 @@ class RecordingArchive:
             manifest.setdefault("stages", {})["transcript"] = {"status": "ready" if all_segments else "empty"}
             if manifest["stages"].get("summary", {}).get("status") == "ready":
                 manifest["stages"]["summary"]["status"] = "stale"
-            _atomic(folder / "transcript.json", {"segments": all_segments, "execution": None})
+            if manifest["stages"].get("terminology", {}).get("status") == "ready":
+                manifest["stages"]["terminology"]["status"] = "stale"
+            transfer = {"applied": [], "needs_review": []}
+            for ref in updated_refs:
+                pdata = _read(pa.directory(ref["part_id"]) / "transcript.json", {})
+                for key in ("applied", "needs_review"):
+                    for entry in (pdata.get("correction_transfer") or {}).get(key, []):
+                        transfer[key].append({**entry, "part_id": ref["part_id"],
+                            "source_path": f"parts/meetings/{ref['part_id']}/{entry.get('source_path', '')}"})
+            _atomic(folder / "transcript.json", {"segments": all_segments, "execution": execution, "correction_transfer": transfer})
             lines = [f"[{s.get('global_start') if s.get('global_start') is not None else '?'}] {s.get('speaker') or 'Unknown speaker'}: {s.get('text','')}" for s in all_segments]
             (folder / "transcript.md").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
             if all_frames: _atomic(folder / "frames.json", {"frames": all_frames})
@@ -374,21 +409,32 @@ class RecordingArchive:
             _atomic(folder / "manifest.json", manifest)
             return manifest
 
-    def write_transcript(self, recording_id: str, segments: list[dict], execution: dict | None = None) -> dict:
+    def write_transcript(self, recording_id: str, segments: list[dict], execution: dict | None = None,
+                         expected_revision: int | None = None, *, transfer_corrections: bool = True) -> dict:
         with _lock(self.root):
             manifest = self.get(recording_id)
+            if expected_revision is not None and int(manifest.get("transcript_revision", 0)) != int(expected_revision):
+                raise ValueError("transcript_revision is stale")
             folder = self.directory(recording_id)
+            previous_transcript = _read(folder / "transcript.json", {})
             normalized = []
             for i, raw in enumerate(segments):
                 s = dict(raw)
                 normalized.append({**s, "id": str(s.get("id", i)), "start": s.get("start"), "end": s.get("end"),
                                    "text": str(s.get("text", "")), "speaker": s.get("speaker")})
+            correction_transfer = previous_transcript.get("correction_transfer", {"applied": [], "needs_review": []})
+            if (transfer_corrections and isinstance(execution, dict) and execution.get("speaker_attribution")):
+                from .transcript_edits import transfer_confirmed_edits
+                correction_transfer = transfer_confirmed_edits(folder, normalized, previous_transcript)
             manifest["transcript_revision"] = int(manifest.get("transcript_revision", 0)) + 1
             manifest["revision"] = int(manifest.get("revision", 0)) + 1
             manifest.setdefault("stages", {})["transcript"] = {"status": "ready" if normalized else "empty"}
             if manifest.get("stages", {}).get("summary", {}).get("status") == "ready":
                 manifest["stages"]["summary"]["status"] = "stale"
-            _atomic(folder / "transcript.json", {"segments": normalized, "execution": execution})
+            if manifest.get("stages", {}).get("terminology", {}).get("status") == "ready":
+                manifest["stages"]["terminology"]["status"] = "stale"
+            _atomic(folder / "transcript.json", {"segments": normalized, "execution": execution,
+                                                   "correction_transfer": correction_transfer})
             lines = [f"[{s['start'] if s['start'] is not None else '?'}] {s['speaker'] or 'Unknown speaker'}: {s['text']}" for s in normalized]
             temp = folder / "transcript.md.tmp"
             temp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
@@ -403,6 +449,11 @@ class RecordingArchive:
                 raise ValueError("transcript_revision is stale")
             if transcript_revision <= 0 or manifest.get("stages", {}).get("transcript", {}).get("status") not in {"ready", "empty"}:
                 raise ValueError("A completed transcript is required before publishing a summary")
+            terminology = manifest.get("stages", {}).get("terminology")
+            if isinstance(terminology, dict) and (
+                    terminology.get("status") != "ready" or
+                    terminology.get("transcript_revision") != manifest.get("transcript_revision")):
+                raise ValueError("Current terminology processing must be ready before publishing a summary")
             if not str(text).strip():
                 raise ValueError("Summary text must not be empty")
             if not coverage_complete:

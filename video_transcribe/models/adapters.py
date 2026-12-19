@@ -16,9 +16,15 @@ def _cancelled(cancelled):
 def _segments(rows):
     result = []
     for i, row in enumerate(rows or []):
-        result.append({"id": row.get("id", str(i)), "start": row.get("start"), "end": row.get("end"),
-                       "text": str(row.get("text", "")), "speaker": row.get("speaker"),
-                       **({"words": row["words"]} if row.get("words") is not None else {})})
+        # Keep caller metadata intact; adapters that transform punctuation may
+        # change text while preserving attribution and relation evidence.
+        normalized = dict(row)
+        normalized.setdefault("id", str(i))
+        normalized.setdefault("start", None)
+        normalized.setdefault("end", None)
+        normalized["text"] = str(row.get("text", ""))
+        normalized.setdefault("speaker", None)
+        result.append(normalized)
     return result
 
 
@@ -153,18 +159,28 @@ class NemotronAdapter(Adapter):
         if custom_executable is not None and not custom_executable.is_file():
             raise StageUnavailable(stage, "dependency_missing", f"Configured Nemotron executable does not exist: {custom_executable}", cpu_approval_required=False)
         from services.diarization import assign_speakers, run_diarization
+        interval_mode = (options or {}).get("output_kind") == "intervals"
         device = (options or {}).get("device", "gpu")
         if device in {"gpu", "cuda", "vulkan"}:
             from services.diarization_runtime import diarization_options, resolve_diarization_device
             requested = (options or {}).get("device_id")
             expected_backend = (options or {}).get("backend") or (device if device in {"cuda", "vulkan"} else self.profile.get("backend"))
             if custom_executable is not None:
-                selected = resolve_diarization_device(requested or "auto", model_path=custom_model,
+                interval_requested = requested
+                selected = resolve_diarization_device(interval_requested or "auto", model_path=custom_model,
                                                       executable_override=custom_executable,
                                                       backend=expected_backend)
+                if interval_mode and selected.get("backend") == "cpu":
+                    raise StageUnavailable(stage, "device_unavailable", "Nemotron did not resolve to a GPU device.")
             elif requested:
                 selected = resolve_diarization_device(requested, model_path=custom_model)
             elif device == "gpu" and expected_backend:
+                choices = diarization_options().get("devices", [])
+                match = next((row for row in choices if row.get("backend") == expected_backend and row.get("available")), None)
+                if not match:
+                    raise StageUnavailable(stage, "device_unavailable", f"Nemotron {expected_backend} GPU is unavailable.")
+                selected = resolve_diarization_device(match["id"], model_path=custom_model)
+            elif interval_mode:
                 choices = diarization_options().get("devices", [])
                 match = next((row for row in choices if row.get("backend") == expected_backend and row.get("available")), None)
                 if not match:
@@ -183,6 +199,26 @@ class NemotronAdapter(Adapter):
             requested = selected["id"]
         if device not in {"gpu", "cpu", "cuda", "vulkan"}:
             raise StageUnavailable(stage, "device_unavailable", f"Unsupported Nemotron device {device}.")
+        # This contract is deliberately independent of ASR and turn assembly.
+        if interval_mode:
+            from services.diarization import _run_diarization_device
+            from services.diarization_runtime import resolve_diarization_model
+            model_resolver = (lambda: custom_model.resolve()) if custom_model is not None else resolve_diarization_model
+            if custom_executable is not None:
+                selected = {**selected, "executable": str(custom_executable.resolve())}
+            result = _run_diarization_device(str(Path(source).expanduser().resolve()), selected,
+                                             model_resolver, cancelled=cancelled)
+            effective = result.get("effectiveDevice", {})
+            from services.diarization_runtime import MODEL_REVISION, VERSION as runtime_version
+            execution = {"model": self.profile.get("model_id"), "runtime": selected.get("executable"),
+                         "requested": {"device": device, "device_id": selected.get("id"),
+                                       "backend": (options or {}).get("backend", self.profile.get("backend"))},
+                         "effective": {"device": effective.get("id"), "backend": effective.get("backend")},
+                         "profile": (options or {}).get("profile"),
+                         "model_revision": MODEL_REVISION if custom_model is None else None,
+                         "weights": str(custom_model) if custom_model is not None else weight,
+                         "runtime_version": runtime_version, "speaker_limit": 8}
+            return {"intervals": result["intervals"], "execution": execution, "schema_version": 2}
         segments = _segments((input_data or {}).get("segments", []))
         from services.asr_engine import _prepare_audio
         workspace = Path(workdir or ".").resolve()

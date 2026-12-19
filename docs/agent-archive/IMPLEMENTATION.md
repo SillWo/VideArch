@@ -106,9 +106,12 @@ small task adapters. No fake model implementations in production.
 `video_transcribe.models.run_stage(stage, source, workdir, options, *,
 input_data=None, progress=None, cancelled=None) -> dict` executes a concrete adapter.
 Stages are `asr`, `diarization`, `punctuation`. ASR returns `segments`, `language`,
-`duration_seconds`, `execution`. Other stages return updated `segments`, retain
-timing/speaker identity and add execution diagnostics. Each execution identifies
-model, requested/effective device/backend and runtime.
+`duration_seconds`, `execution`. With `output_kind=intervals`, diarization returns
+overlapping activity intervals and execution diagnostics. The compatibility API
+also supports diarized segments. The model-independent `speaker_attribution`
+stage runs deterministic CPU calculations over the two outputs. Punctuation
+changes displayed text while preserving turn IDs, order, times and original words.
+Each inference identifies the model, requested/effective device and backend.
 
 GPU is the requested default for all three inference stages. On missing/failed GPU,
 raise a structured failure that requires the agent to obtain user consent before
@@ -131,6 +134,15 @@ job status/cancel/resume/CPU approval, catalog/search, bounded transcript ranges
 actual JPEG frames, summary publication, date confirmation, migration and explicit
 single-recording media deletion. Read-only calls never trigger preparation.
 
+The default transcript response remains compatible. With `view=compact`, turn
+times are seconds and `word_times_ms` holds ASR intervals in milliseconds from
+meeting start, with null for missing timing. Check `text_words_mismatch` before
+associating words with displayed text. With `view=detailed`, inspect original
+words, compatible decisions, diagnostics and correction references. Request
+`evidence_id`, `context` (up to 20 turns on either side), and the search hit's
+`expected_revision` to retrieve the hit first, then neighbors and linked turns.
+Follow `next_offset` with that revision. See [the design](DIARIZATION.md).
+
 For multipart ingestion, `inspect_media_files(paths)` is read-only and never
 creates catalog entries. Group only whole files whose embedded metadata supports
 an ordered gap from 0 to 60 seconds, or files known to continue one specific
@@ -151,12 +163,17 @@ composite summary are ready. Do not start duplicate active preparation or append
 new parts to an existing composite.
 
 Private staging lives at `<archive>/.preparations/<preparation-id>/archive` and
-is outside the catalog. Final preparation reuses staged work and publishes schema-2
-composites with ordered part IDs and `parts/meetings/<uuid>` directories. Each part
-owns its transcript, media, frames, and processing state. The composite summary
-covers every part. Its timeline concatenates complete part durations in order,
-without added gaps or overlap trimming; speaker identity remains local to each
-part. Evidence identifies both part-local and composite times and the exact media.
+is outside the catalog. A `preliminary_ready` transcript is timed ASR for one
+source, available through `read_prepared_transcript`. It has no speaker attribution.
+After ordering the sources, normalize and concatenate PCM in order, preserving
+full part durations. Run ASR and diarization once for the complete meeting.
+The parent owns speech checkpoints. Each part retains media, frames and its
+projection under `parts/meetings/<uuid>`. A turn ends at a part boundary.
+A word spanning the boundary occurs once, with both local media spans.
+New speaker labels have meeting scope. Legacy composite labels remain part-local.
+If joint processing stops, expose stage, original error and affected part via
+`job_status`. Preserve the previous transcript and require explicit consent for
+any CPU inference retry. The summary covers all parts.
 Changed membership or order creates a new composite rather than appending parts to
 an existing one. Summary and date edits continue through their revision-checked
 workflows.
@@ -180,9 +197,14 @@ concurrent processing of the same recording. Worker launch is detached using an 
 adapter; closing the MCP process must leave the technical work running.
 
 `video_transcribe.pipeline.prepare_recording(root, recording_id, options,
-progress=None, cancelled=None)` executes probe/normalization, ASR, diarization,
+progress=None, cancelled=None)` executes probe/normalization, ASR, diarization, attribution,
 punctuation, full-resolution frames (video only), compact media, and catalog
 publication. Reuse valid checkpoints of the same source/config fingerprint.
+Keep ASR, intervals, attribution and punctuation checkpoints separate. A policy
+change can reuse compatible words and intervals even after media removal.
+Reprocessing increments the transcript revision, invalidates the previous
+summary and transfers confirmed glossary changes only at unambiguous anchors.
+Read `correction_transfer.needs_review` for conflicting or unlocated decisions.
 Normalize audio onto the original media timeline before model stages. The default
 ASR profile is `parakeet`; role profiles are `nemotron` and `kontur_punctuation`.
 Request GPU by default and pass profile/runtime configuration to model adapters.

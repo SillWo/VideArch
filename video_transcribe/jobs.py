@@ -14,11 +14,21 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from typing import Any
 
 from .config import resolve_config
 
 _ACTIVE = ("queued", "running", "awaiting_cpu_approval")
+_NEXT_ACTIONS = {
+    "device_unavailable": "Verify GPU/runtime availability or approve CPU processing for this stage.",
+    "part_audio_unavailable": "Restore or reimport the affected part audio, then retry the preparation.",
+    "model_unavailable": "Install or select an available model, then retry the stage.",
+    "checkpoint_unavailable": "Restore required checkpoints or rerun the dependent stages.",
+    "invalid_stage_output": "Check the model/runtime output and configuration, then retry the stage.",
+}
+
+
+def _failure_next_action(error):
+    return _NEXT_ACTIONS.get(error.get("code"))
 
 
 def _now(): return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
@@ -182,12 +192,12 @@ class JobManager:
         with self._recording_submission_guard(recording_id):
             with self._db() as db:
                 db.execute("BEGIN IMMEDIATE")
-                candidates = db.execute("SELECT * FROM jobs WHERE recording_id=? AND state IN ('queued','running','awaiting_cpu_approval','awaiting_summary') ORDER BY created_at DESC", (recording_id,)).fetchall()
+                candidates = db.execute("SELECT * FROM jobs WHERE recording_id=? AND state IN ('queued','running','awaiting_cpu_approval','awaiting_summary','awaiting_terminology') ORDER BY created_at DESC", (recording_id,)).fetchall()
                 existing = next((row for row in candidates if row["options_hash"]==options_hash), None)
                 if existing:
                     job_id = existing["job_id"]
-                elif any(row["state"] in {"running","awaiting_cpu_approval"} for row in candidates):
-                    raise RuntimeError("Another job for this recording is running or waiting for CPU consent.")
+                elif any(row["state"] in {"running","awaiting_cpu_approval","awaiting_terminology"} for row in candidates):
+                    raise RuntimeError("Another job for this recording is running or waiting for consent or terminology.")
                 else:
                     job_id = str(uuid.uuid4())
                     now = _now()
@@ -255,6 +265,8 @@ class JobManager:
         value={key: (json.loads(row[key]) if key in {"options","cpu_approved","progress","execution","error","result","checkpoints"} and row[key] else row[key])
                for key in row.keys()}
         if isinstance(value.get("options"),dict): value["options"].pop("_runtime_config",None)
+        if value.get("state") == "awaiting_terminology":
+            value["next_action"] = "resolve_terminology"
         return value
 
     def cancel(self, job_id):
@@ -264,9 +276,9 @@ class JobManager:
             previous=row["state"]
             if row["state"] == "queued":
                 db.execute("UPDATE jobs SET state='cancelled',cancel_requested=1,updated_at=? WHERE job_id=?", (_now(),job_id))
-            elif row["state"] in {"running","awaiting_cpu_approval"}:
-                db.execute("UPDATE jobs SET cancel_requested=1,state=CASE WHEN state='awaiting_cpu_approval' THEN 'cancelled' ELSE state END,updated_at=? WHERE job_id=?", (_now(),job_id))
-        if previous in {"queued","awaiting_cpu_approval"}:
+            elif row["state"] in {"running","awaiting_cpu_approval","awaiting_terminology"}:
+                db.execute("UPDATE jobs SET cancel_requested=1,state=CASE WHEN state IN ('awaiting_cpu_approval','awaiting_terminology') THEN 'cancelled' ELSE state END,updated_at=? WHERE job_id=?", (_now(),job_id))
+        if previous in {"queued","awaiting_cpu_approval","awaiting_terminology"}:
             _update_manifest_job(self.root,row["recording_id"],job_id,"cancelled",clear_waiting=True)
         return self.get(job_id)
 
@@ -280,7 +292,7 @@ class JobManager:
                 db.execute("BEGIN IMMEDIATE")
                 row = db.execute("SELECT state FROM jobs WHERE job_id=?", (str(job_id),)).fetchone()
                 if not row: raise KeyError(job_id)
-                if row["state"] not in {"failed","cancelled"}: raise ValueError("Only failed or cancelled jobs can be resumed")
+                if row["state"] not in {"failed","cancelled","awaiting_terminology"}: raise ValueError("Only failed, cancelled, or terminology-waiting jobs can be resumed")
                 db.execute("UPDATE jobs SET state='queued',cancel_requested=0,error=NULL,updated_at=? WHERE job_id=?", (_now(),job_id))
         self._ensure_worker()
         return self.get(job_id)
@@ -288,7 +300,7 @@ class JobManager:
     def approve_cpu(self, job_id, stage, approved):
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT state,stage,cpu_approved FROM jobs WHERE job_id=?", (str(job_id),)).fetchone()
+            row = db.execute("SELECT state,stage,cpu_approved,error,recording_id FROM jobs WHERE job_id=?", (str(job_id),)).fetchone()
             if not row: raise KeyError(job_id)
             if row["state"] != "awaiting_cpu_approval" or row["stage"] != stage:
                 raise ValueError("CPU consent only applies to the currently waiting stage")
@@ -296,10 +308,14 @@ class JobManager:
                 choices = set(json.loads(row["cpu_approved"] or "[]")); choices.add(stage)
                 db.execute("UPDATE jobs SET state='queued',cpu_approved=?,error=NULL,updated_at=? WHERE job_id=?", (_json(sorted(choices)),_now(),job_id))
             else:
-                db.execute("UPDATE jobs SET state='failed',error=?,updated_at=? WHERE job_id=?", (_json({"code":"cpu_fallback_denied","details":"CPU fallback was not approved."}),_now(),job_id))
+                cause = json.loads(row["error"] or "{}")
+                denied = {"code":"cpu_fallback_denied", "details":"CPU fallback was not approved.", "cause":cause,
+                          "stage":row["stage"], "recording_id":cause.get("recording_id", row["recording_id"]), "retryable":True}
+                denied["next_action"] = _failure_next_action(cause)
+                db.execute("UPDATE jobs SET state='failed',error=?,updated_at=? WHERE job_id=?", (_json(denied),_now(),job_id))
             recording=db.execute("SELECT recording_id FROM jobs WHERE job_id=?",(job_id,)).fetchone()[0]
         if not approved:
-            _update_manifest_job(self.root,recording,job_id,"failed",{"code":"cpu_fallback_denied","details":"CPU fallback was not approved."},clear_waiting=True)
+            _update_manifest_job(self.root,recording,job_id,"failed",denied,clear_waiting=True)
         if approved: self._ensure_worker()
         return self.get(job_id)
 
@@ -430,17 +446,21 @@ def _run_job(manager: JobManager, job_id):
             pipeline_options = dict(options.get("pipeline_options") or {})
             pipeline_options["cpu_approved_stages"] = approved
             pipeline_options["_preparation_cache_root"] = str(manager.root)
+            pipeline_options["_preliminary_asr"] = True
             if runtime_config:
                 pipeline_options["_runtime_config"] = runtime_config
             result = prepare_recording(options["staging_root"], options["recording_id"],
                                        pipeline_options, progress, cancel_check)
             result["preparation_id"] = options["preparation_id"]
-            result["status"] = "completed" if result.get("status") == "awaiting_summary" else result.get("status")
-            _record_prepared_cache(manager.root, options, result)
+            result_status = result.get("status") or "awaiting_summary"
+            state = "completed" if result_status in {"awaiting_summary", "preliminary_ready"} else result_status
+            if result_status == "awaiting_summary":
+                _record_prepared_cache(manager.root, options, result)
             with manager._db() as db:
-                db.execute("UPDATE jobs SET state='completed',stage='complete',result=?,execution=?,heartbeat=?,updated_at=?,pid=NULL,pid_created=NULL,error=NULL WHERE job_id=?",
-                           (_json(result),_json(result.get("execution",{})),_now(),_now(),job_id))
-            _update_preparation_state(manager.root, options["preparation_id"], "completed", job_id)
+                db.execute("UPDATE jobs SET state=?,stage=?,result=?,execution=?,heartbeat=?,updated_at=?,pid=NULL,pid_created=NULL,error=NULL WHERE job_id=?",
+                           (state, "complete" if state == "completed" else state,
+                            _json(result),_json(result.get("execution",{})),_now(),_now(),job_id))
+            _update_preparation_state(manager.root, options["preparation_id"], state, job_id)
             return
         test_adapter=stored.get("test_worker_adapter")
         if test_adapter:
@@ -450,22 +470,34 @@ def _run_job(manager: JobManager, job_id):
             from .pipeline import prepare_recording
             result=prepare_recording(manager.root,row["recording_id"],options,progress,cancel_check)
         state=result.get("status","awaiting_summary")
-        if state not in {"awaiting_summary","completed"}: state="awaiting_summary"
+        if state not in {"awaiting_summary","awaiting_terminology","completed"}: state="awaiting_summary"
         if archive:
             manifest=archive.get(row["recording_id"]); stages=dict(manifest.get("stages",{})); stages["job"]={"status":state,"job_id":job_id}
             manifest=archive.update(row["recording_id"],stages=stages)
             result["manifest"]=manifest
         with manager._db() as db:
-            db.execute("UPDATE jobs SET state=?,stage='complete',result=?,execution=?,heartbeat=?,updated_at=?,pid=NULL,pid_created=NULL,error=NULL WHERE job_id=?",
-                       (state,_json(result),_json(result.get("execution",{})),_now(),_now(),job_id))
+            db.execute("UPDATE jobs SET state=?,stage=?,result=?,execution=?,heartbeat=?,updated_at=?,pid=NULL,pid_created=NULL,error=NULL WHERE job_id=?",
+                       (state, "resolve_terminology" if state == "awaiting_terminology" else "complete",
+                        _json(result),_json(result.get("execution",{})),_now(),_now(),job_id))
     except Exception as exc:
         from .pipeline import CPUApprovalRequired, PipelineFailure
         if isinstance(exc,CPUApprovalRequired):
             state="awaiting_cpu_approval"; stage=exc.stage; err={**exc.error,"stage":exc.stage}
+            err.setdefault("recording_id", options.get("recording_id", row["recording_id"]))
+            err.setdefault("retryable", True)
+            action = _failure_next_action(err)
+            if action: err["next_action"] = action
         elif isinstance(exc,PipelineFailure):
-            state="cancelled" if exc.error.get("code")=="cancelled" else "failed"; stage=exc.stage; err=exc.error
+            state="cancelled" if exc.error.get("code")=="cancelled" else "failed"; stage=exc.stage; err=dict(exc.error)
+            err.setdefault("recording_id", options.get("recording_id", row["recording_id"]))
+            err.setdefault("stage", stage)
+            err.setdefault("retryable", state != "cancelled")
+            action = _failure_next_action(err)
+            if action: err["next_action"] = action
         else:
-            state="cancelled" if cancel_check() else "failed"; stage="worker"; err={"code":"worker_exception","details":f"{type(exc).__name__}: {exc}","traceback":traceback.format_exc()[-3000:]}
+            state="cancelled" if cancel_check() else "failed"; stage="worker"; err={"code":"worker_exception","details":f"{type(exc).__name__}: {exc}","traceback":traceback.format_exc()[-3000:], "recording_id":row["recording_id"],"stage":"worker", "retryable":not cancel_check()}
+        if state == "cancelled":
+            err = {**err, "code": "cancelled", "recording_id": row["recording_id"], "stage": stage, "retryable": False}
         with manager._db() as db:
             db.execute("UPDATE jobs SET state=?,stage=?,error=?,heartbeat=?,updated_at=?,pid=NULL,pid_created=NULL WHERE job_id=?",
                        (state,stage,_json(err),_now(),_now(),job_id))

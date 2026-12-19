@@ -1,4 +1,5 @@
 """Incremental SQLite/FTS archive catalog with optional cached local vectors."""
+
 from __future__ import annotations
 
 import hashlib
@@ -111,15 +112,50 @@ class Catalog:
                 rid = str(manifest.get("recording_id") or path.parent.name)
                 if (self.root / ".deletions" / f"{rid}.json").exists():
                     continue
+                stages = manifest.get("stages", {})
+                terminology = stages.get("terminology")
+                # Terminology runs are private until their current transcript
+                # revision is summarized. Omitting them from `seen` also
+                # removes any older lexical rows and cached vectors below.
+                if isinstance(terminology, dict):
+                    summary_stage = stages.get("summary", {})
+                    if (
+                        terminology.get("status") != "ready"
+                        or terminology.get("transcript_revision")
+                        != manifest.get("transcript_revision")
+                        or summary_stage.get("status") != "ready"
+                        or summary_stage.get("transcript_revision")
+                        != manifest.get("transcript_revision")
+                    ):
+                        continue
+                if manifest.get("schema_version") == 2:
+                    # A term-enabled composite inherits the visibility boundary
+                    # from each part until it has its own assembled terminology
+                    # stage and complete summary.
+                    parts = manifest.get("parts", [])
+                    child_terms = []
+                    for part in parts:
+                        child = _read(path.parent / part.get("directory", "") / "manifest.json", {})
+                        child_term = child.get("stages", {}).get("terminology")
+                        if isinstance(child_term, dict):
+                            child_terms.append((child, child_term))
+                    if child_terms and any(
+                        term.get("status") != "ready"
+                        or term.get("transcript_revision")
+                        != child.get("transcript_revision")
+                        for child, term in child_terms
+                    ):
+                        continue
+                    if child_terms and not isinstance(terminology, dict):
+                        continue
                 seen.add(rid)
                 signature = self._signature(path, manifest)
                 if existing.get(rid) == signature:
                     continue
                 db.execute("DELETE FROM evidence WHERE recording_id=?", (rid,))
-                if self._fts:
-                    db.execute("DELETE FROM evidence_fts WHERE recording_id=?", (rid,))
+                if self._fts: db.execute("DELETE FROM evidence_fts WHERE recording_id=?", (rid,))
                 summary_path = path.parent / "summary.md"
-                summary_stage=manifest.get("stages",{}).get("summary",{})
+                summary_stage = manifest.get("stages", {}).get("summary", {})
                 summary_valid=(summary_stage.get("status")=="ready" and
                                summary_stage.get("transcript_revision")==manifest.get("transcript_revision"))
                 if manifest.get("schema_version") == 2 and manifest.get("stages", {}).get("transcript", {}).get("status") not in {"ready", "empty"}:
@@ -149,7 +185,7 @@ class Catalog:
                 transcript = _read(path.parent / "transcript.json", {"segments": []})
                 for i, segment in enumerate(transcript.get("segments", [])):
                     rows.append((rid, str(segment.get("id", i)), "transcript", segment.get("start"), segment.get("end"), str(segment.get("text") or ""), json.dumps(segment, ensure_ascii=False)))
-                rows=[row for row in rows if row[5].strip()]
+                rows = [row for row in rows if row[5].strip()]
                 for row in rows:
                     content_hash = hashlib.sha256(row[5].encode("utf-8")).hexdigest()
                     db.execute("INSERT OR REPLACE INTO evidence VALUES(?,?,?,?,?,?,?,?)", (*row[:6], content_hash, row[6]))
@@ -161,11 +197,6 @@ class Catalog:
                                (rid, model_id, rid))
                 counters["updated"] += 1
                 counters["updated_segments"] += sum(1 for row in rows if row[2]=="transcript")
-            if model_id:
-                # This also retries failed first-time encodes and notices a newly
-                # installed or updated local model for unchanged packages.
-                for row in db.execute("SELECT e.* FROM evidence e LEFT JOIN vectors v ON v.model=? AND v.recording_id=e.recording_id AND v.evidence_id=e.evidence_id AND v.kind=e.kind AND v.content_hash=e.content_hash WHERE v.vector IS NULL", (model_id,)):
-                    missing_vectors.append(((row["recording_id"],row["evidence_id"],row["kind"],row["start"],row["end"],row["text"]),row["content_hash"]))
             stale = set(existing) - seen
             for rid in stale:
                 db.execute("DELETE FROM recordings WHERE recording_id=?", (rid,))
@@ -173,6 +204,11 @@ class Catalog:
                 db.execute("DELETE FROM vectors WHERE recording_id=?", (rid,))
                 if self._fts: db.execute("DELETE FROM evidence_fts WHERE recording_id=?", (rid,))
             counters["removed"] = len(stale)
+            if model_id:
+                # Run after stale-record removal so hidden terminology work
+                # cannot be re-embedded from an older catalog generation.
+                for row in db.execute("SELECT e.* FROM evidence e LEFT JOIN vectors v ON v.model=? AND v.recording_id=e.recording_id AND v.evidence_id=e.evidence_id AND v.kind=e.kind AND v.content_hash=e.content_hash WHERE v.vector IS NULL", (model_id,)):
+                    missing_vectors.append(((row["recording_id"],row["evidence_id"],row["kind"],row["start"],row["end"],row["text"]),row["content_hash"]))
             semantic_error = None
             if embedder is not None and missing_vectors:
                 try:
@@ -242,7 +278,20 @@ class Catalog:
         mode = filters.pop("mode", "hybrid")
         if mode not in {"hybrid", "text", "semantic"}: raise ValueError("mode must be hybrid, text, or semantic")
         self.rebuild(semantic=mode != "text")
-        tokens = self._tokens(query or "")
+        queries = [query or ""]
+        if query:
+            try:
+                from .terminology import expand_query
+
+                queries.extend(expand_query(self.root, query) or [])
+            except (ImportError, AttributeError):
+                pass
+        queries = list(
+            dict.fromkeys(str(item) for item in queries if str(item).strip())
+        )
+        tokens = list(
+            dict.fromkeys(token for item in queries for token in self._tokens(item))
+        )
         with self._connect() as db:
             recordings = self._filtered(db, filters, exclude_incomplete_composite=True)
             allowed = {r["recording_id"] for r in recordings}
@@ -281,21 +330,42 @@ class Catalog:
             if mode in {"hybrid", "semantic"} and embedder is not None and query:
                 try:
                     model_id = self._fingerprint(embedder)
-                    q = embedder.encode_queries([query])[0]
-                    for row in db.execute("SELECT e.*,v.vector FROM evidence e JOIN vectors v USING(recording_id,evidence_id,kind) WHERE v.model=?", (model_id,)):
+                    query_vectors = embedder.encode_queries(queries)
+                    for row in db.execute(
+                        "SELECT e.*,v.vector FROM evidence e JOIN vectors v USING(recording_id,evidence_id,kind) WHERE v.model=?",
+                        (model_id,),
+                    ):
                         if row["recording_id"] in allowed:
-                            key=(row["recording_id"],row["evidence_id"],row["kind"])
-                            semantic_scores[key] = float(self._cosine(self._unpack(row["vector"]), q))
-                            docs_by_key.setdefault(key, {k: row[k] for k in ("recording_id","evidence_id","kind","start","end","text","content_hash")})
+                            key = (row["recording_id"], row["evidence_id"], row["kind"])
+                            semantic_scores[key] = max(
+                                float(self._cosine(self._unpack(row["vector"]), q))
+                                for q in query_vectors
+                            )
+                            docs_by_key.setdefault(
+                                key,
+                                {
+                                    k: row[k]
+                                    for k in (
+                                        "recording_id",
+                                        "evidence_id",
+                                        "kind",
+                                        "start",
+                                        "end",
+                                        "text",
+                                        "content_hash",
+                                        "provenance",
+                                    )
+                                },
+                            )
                     semantic = {"status":"ready", "available":True, "coverage":len(semantic_scores)/max(1,total_evidence)}
                 except Exception as exc:
                     semantic = {"status":"unavailable_error", "available":False, "reason":str(exc)}
-        lexical_order=sorted(lexical,key=lambda k:(-lexical[k],k))
-        semantic_order=sorted(semantic_scores,key=lambda k:(-semantic_scores[k],k))
-        lexical_ranks={key:i for i,key in enumerate(lexical_order,1)}
-        semantic_ranks={key:i for i,key in enumerate(semantic_order,1)}
+        lexical_order = sorted(lexical, key=lambda k: (-lexical[k], k))
+        semantic_order = sorted(semantic_scores, key=lambda k: (-semantic_scores[k], k))
+        lexical_ranks = {key: i for i, key in enumerate(lexical_order, 1)}
+        semantic_ranks = {key: i for i, key in enumerate(semantic_order, 1)}
         keys=set(lexical_ranks) if mode=="text" else set(semantic_ranks) if mode=="semantic" else set(lexical_ranks)|set(semantic_ranks)
-        found={}
+        found = {}
         for key in keys:
             if mode=="text": score=1/(60+lexical_ranks[key]); source="lexical"
             elif mode=="semantic": score=semantic_scores[key]; source="semantic"
@@ -306,20 +376,47 @@ class Catalog:
             else: score=1/(60+lexical_ranks[key]); source="lexical"
             if key in docs_by_key: found[key]=(score,docs_by_key[key],source)
         ranked=sorted(found.values(), key=lambda x:(-x[0],x[1]["recording_id"],x[1]["kind"],x[1]["evidence_id"]))
-        page=ranked[max(0,offset):max(0,offset)+max(0,limit)]
-        results=[]
-        for score,d,match_source in page:
-            r=record_by_id.get(d["recording_id"],{})
-            key=(d["recording_id"],d["evidence_id"],d["kind"])
+        page = ranked[max(0, offset) : max(0, offset) + max(0, limit)]
+        results = []
+        for score, d, match_source in page:
+            r = record_by_id.get(d["recording_id"], {})
+            key = (d["recording_id"], d["evidence_id"], d["kind"])
             manifest = json.loads(r.get("manifest") or "{}")
             try: segment_provenance = json.loads(d.get("provenance") or "{}")
             except (TypeError, ValueError): segment_provenance = {}
             provenance = self._evidence_provenance(manifest, d["recording_id"], d["evidence_id"], d["kind"], segment_provenance)
-            results.append({"recording_id":d["recording_id"],"title":r.get("title"),"date":r.get("date"),
-                            "evidence_id":d["evidence_id"],"kind":d["kind"],"start":d["start"],"end":d["end"],
-                            "text":d["text"],"score":score,"match_kind":match_source,
-                            "match_sources":["lexical","semantic"] if mode=="hybrid" and key in semantic_ranks and key in lexical_ranks else ["semantic"] if key in semantic_ranks else ["lexical"],
-                            **provenance})
+            results.append(
+                {
+                    "recording_id": d["recording_id"],
+                    "title": r.get("title"),
+                    "date": r.get("date"),
+                    "evidence_id": d["evidence_id"],
+                    "kind": d["kind"],
+                    "start": d["start"],
+                    "end": d["end"],
+                    "transcript_revision": manifest.get("transcript_revision"),
+                    **(
+                        {
+                            "speaker_scope": segment_provenance.get(
+                                "speaker_scope", "part"
+                            )
+                        }
+                        if d["kind"] == "transcript"
+                        else {}
+                    ),
+                    "text": d["text"],
+                    "score": score,
+                    "match_kind": match_source,
+                    "match_sources": ["lexical", "semantic"]
+                    if mode == "hybrid"
+                    and key in semantic_ranks
+                    and key in lexical_ranks
+                    else ["semantic"]
+                    if key in semantic_ranks
+                    else ["lexical"],
+                    **provenance,
+                }
+            )
         if mode=="semantic" and not semantic["available"]:
             results=[]; ranked=[]
         return {"results":results,"total":len(ranked),"next_offset":offset+len(page) if offset+len(page)<len(ranked) else None,

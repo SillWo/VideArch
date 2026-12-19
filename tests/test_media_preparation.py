@@ -1,12 +1,13 @@
 import json
 import shutil
+import wave
 from pathlib import Path
 
 import pytest
 
 from video_transcribe.archive import RecordingArchive
 from video_transcribe.jobs import JobManager, _run_job
-from video_transcribe.pipeline import CPUApprovalRequired, PipelineFailure
+from video_transcribe.pipeline import CPUApprovalRequired
 from video_transcribe.preparation import (inspect_media_files, prepare_media_files,
                                           read_prepared_transcript, register_prepared_part,
                                           reuse_staged_part)
@@ -158,10 +159,11 @@ def test_failed_staging_group_caches_completed_part_for_later_composite(tmp_path
 
     root = tmp_path / "archive"
     sources = [tmp_path / f"part-{i}.wav" for i in range(3)]
-    for i, source in enumerate(sources): source.write_bytes(f"part-{i}".encode())
+    for i, source in enumerate(sources):
+        with wave.open(str(source), "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(bytes([i, 0]) * 16000)
     staged = prepare_media_files(root, sources, start_worker=False)
     manager = JobManager(root)
-    staging_root = staged["archive_root"]
     part_ids = staged["recording_ids"]
     calls = []
     fail = {"once": True}
@@ -169,7 +171,9 @@ def test_failed_staging_group_caches_completed_part_for_later_composite(tmp_path
     def media_ops():
         def probe(_): return {"kind": "audio", "duration_seconds": 10.0, "streams": []}
         def audio(_, workdir, **kwargs):
-            path = Path(workdir) / "normalized.wav"; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(b"wav")
+            path = Path(workdir) / "normalized.wav"; path.parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(str(path), "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b"\0\0" * 16000)
             return {"path": str(path), "duration_seconds": 10.0}
         def frames(*args, **kwargs): return {"status": "not_applicable", "frames": []}
         def compress(_, outdir, **kwargs):
@@ -198,16 +202,16 @@ def test_failed_staging_group_caches_completed_part_for_later_composite(tmp_path
     _run_job(manager, staged["job"]["job_id"])
     assert manager.get(staged["job"]["job_id"])["state"] == "failed"
     assert manager.get(staged["job"]["job_id"])["error"]["details"] == "staged middle part failure", manager.get(staged["job"]["job_id"])["error"].get("traceback")
-    assert len(list((root / ".prepared_media").glob("*/part.json"))) == 1
+    assert len(list((root / ".prepared_media").glob("*/part.json"))) == 0
 
     target = RecordingArchive(root).import_files([sources[0], sources[2]])
-    before_first_calls = calls.count((part_ids[0], "asr"))
+    before_final_asr = [stage for _, stage in calls].count("asr")
     direct_options = {"_runtime_config": manager.config}
     result = prepare_recording(root, target["recording_id"], direct_options,
                                stage_runner=runner, media_ops=media_ops())
     assert result["status"] == "awaiting_summary"
-    assert calls.count((part_ids[0], "asr")) == before_first_calls == 1
-    assert calls.count((target["parts"][1]["part_id"], "asr")) == 1
+    # One shared ASR pass handles the entire composite after its parts are assembled.
+    assert [stage for _, stage in calls].count("asr") == before_final_asr + 1
     prepared = RecordingArchive(root).get(target["recording_id"])
     RecordingArchive(root).write_summary(target["recording_id"], "Whole call", prepared["transcript_revision"], True)
     saved_revision = RecordingArchive(root).get(target["recording_id"])["transcript_revision"]
@@ -215,4 +219,4 @@ def test_failed_staging_group_caches_completed_part_for_later_composite(tmp_path
                                  stage_runner=runner, media_ops=media_ops())
     assert repeated["transcript_revision"] == saved_revision
     assert repeated["manifest"]["stages"]["summary"]["status"] == "ready"
-    assert calls.count((part_ids[0], "asr")) == before_first_calls == 1
+    assert [stage for _, stage in calls].count("asr") == before_final_asr + 1

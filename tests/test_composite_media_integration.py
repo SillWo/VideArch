@@ -44,27 +44,36 @@ def _make_video(path: Path, *, duration: float) -> None:
          "-c:a", "aac", "-b:a", "64k", str(path))
 
 
-def _fake_gpu_stages():
+def _fake_gpu_stages(paths):
     seen_devices: list[str] = []
-    part_number = 0
+    counts = {"asr": 0, "diarization": 0, "punctuation": 0}
+    offsets=[]
+    cursor=0.0
+    for path in paths:
+        duration=probe_media(path)["duration_seconds"]
+        offsets.append((cursor,duration)); cursor+=duration
 
     def run(stage, source, workdir, options, *, input_data=None, progress=None, cancelled=None):
-        nonlocal part_number
         seen_devices.append(options["device"])
         if stage == "asr":
-            part_number += 1
-            segments = [{"id": f"segment-{part_number}", "start": 0.1, "end": 0.35,
-                         "text": f"integrationneedlepart{part_number}", "speaker": None}]
+            counts[stage]+=1
+            segments = [{"id": f"word-{i}", "start": offset+0.1, "end": offset+0.35,
+                         "text": f"integrationneedlepart{i}", "speaker": None,
+                         "words":[{"text":f"integrationneedlepart{i}","start":offset+0.1,"end":offset+0.35}]}
+                        for i,(offset,_) in enumerate(offsets,1)]
             return {"segments": segments, "language": "en", "duration_seconds": 1,
                     "execution": {"device": options["device"], "fixture": True}}
-        segments = [dict(segment) for segment in input_data["segments"]]
         if stage == "diarization":
-            segments[0]["speaker"] = "speaker_1"
-        elif stage == "punctuation":
-            segments[0]["text"] += "!"
-        return {"segments": segments, "execution": {"device": options["device"], "fixture": True}}
+            counts[stage]+=1
+            return {"intervals":[{"start":0.0,"end":cursor,"speaker":"speaker_1"}],
+                    "execution":{"device":options["device"],"fixture":True}}
+        if stage == "punctuation":
+            counts[stage]+=1
+            return {"segments":[{**segment,"text":segment["text"]+"!"} for segment in input_data["segments"]],
+                    "execution":{"device":options["device"],"fixture":True}}
+        raise AssertionError(f"Unexpected stage: {stage}")
 
-    return run, seen_devices
+    return run, seen_devices, counts
 
 
 def _hash(path: Path) -> str:
@@ -90,10 +99,11 @@ def test_composite_real_media_pipeline_and_evidence_provenance(tmp_path: Path, p
     assert [Path(item["source"]["filename"]).name for item in imported["parts"]] == [path.name for path in paths]
     assert len(list((archive.root / "meetings").glob("*/manifest.json"))) == 1
 
-    stage_runner, seen_devices = _fake_gpu_stages()
+    stage_runner, seen_devices, stage_counts = _fake_gpu_stages(paths)
     prepared = prepare_recording(archive.root, recording_id, {}, stage_runner=stage_runner)
     assert prepared["status"] == "awaiting_summary"
     assert set(seen_devices) == {"gpu"}
+    assert stage_counts == {"asr": 1, "diarization": 1, "punctuation": 1}
 
     composite = archive.get(recording_id)
     part_archive = archive.part_archive(recording_id)
@@ -109,7 +119,9 @@ def test_composite_real_media_pipeline_and_evidence_provenance(tmp_path: Path, p
         retained = json.loads((part_folder / "transcript.json").read_text(encoding="utf-8"))
         assert len(retained["segments"]) == 1
         assert retained["segments"][0]["text"] == f"integrationneedlepart{index}!"
-        assert (part_folder / "media").is_dir()
+        assert retained["segments"][0]["speaker_scope"] == "meeting"
+        assert retained["segments"][0]["speaker"] == "speaker_1"
+        assert list((part_folder / "media").iterdir())
         if paths[index - 1] == video:
             assert (part_folder / "frames.json").is_file()
             assert json.loads((part_folder / "frames.json").read_text(encoding="utf-8"))["frames"]
@@ -127,9 +139,9 @@ def test_composite_real_media_pipeline_and_evidence_provenance(tmp_path: Path, p
         assert segment["local_start"] == pytest.approx(0.1)
         assert segment["global_start"] == pytest.approx(composite["parts"][index]["offset_seconds"] + 0.1, abs=0.03)
         assert segment["start"] == pytest.approx(segment["global_start"])
-        assert segment["local_speaker"] == "speaker_1"
-        assert segment["speaker"] == f"{segment['part_id']}:speaker_1"
-        assert segment["id"].startswith(segment["part_id"] + ":")
+        assert segment["speaker_scope"] == "meeting"
+        assert segment["speaker"] == "speaker_1"
+        assert segment["id"] == f"turn-{index + 1}"
 
     second_segment = segments[1]
     page = _read_transcript(archive, recording_id, start=second_segment["start"], end=second_segment["end"], limit=20)

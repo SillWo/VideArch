@@ -1,176 +1,289 @@
-import json
-from pathlib import Path
+"""Focused contract checks for composite PCM assembly."""
 
+import wave
+from pathlib import Path
+from video_transcribe.archive import RecordingArchive
+from video_transcribe.composite_pipeline import prepare_composite
+from video_transcribe.pipeline import PipelineFailure
 import pytest
 
-from video_transcribe.archive import RecordingArchive
-from video_transcribe.pipeline import PipelineFailure, prepare_recording
+from video_transcribe.composite_audio import concatenate_pcm
 
 
-def _media_ops():
+def test_composite_joint_pcm_has_no_synthetic_gap(tmp_path):
+    paths = []
+    for i, sample in enumerate((111, 222)):
+        path = tmp_path / f"{i}.wav"
+        with wave.open(str(path), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(16000)
+            wav.writeframes(sample.to_bytes(2, "little", signed=True) * 160)
+        paths.append(path)
+    result = concatenate_pcm(paths, tmp_path / "all.wav")
+    with wave.open(result["path"], "rb") as wav:
+        samples = wav.readframes(320)
+    assert samples[:2] == (111).to_bytes(2, "little", signed=True)
+    assert samples[320:322] == (222).to_bytes(2, "little", signed=True)
+    assert result["duration_seconds"] == 0.02
+
+
+def test_composite_e2e_runs_joint_speech_once_and_projects_word_spans(
+    tmp_path, monkeypatch
+):
+    archive = RecordingArchive(tmp_path / "archive")
+    files = [tmp_path / f"p{i}.wav" for i in range(3)]
+    for i, path in enumerate(files):
+        path.write_bytes(f"source{i}".encode())
+    parent = archive.import_files(files)
     calls = []
 
-    def probe(path):
-        return {"kind": "audio", "duration_seconds": 10.0, "streams": [], "date_candidates": []}
+    def probe(_):
+        return {
+            "kind": "audio",
+            "duration_seconds": 1.0,
+            "streams": [],
+            "date_candidates": [],
+        }
 
-    def prepare_audio(path, workdir, **kwargs):
-        target = Path(workdir) / "normalized.wav"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"normalized")
-        return {"path": str(target), "duration_seconds": 10.0, "timeline_origin_seconds": 0}
+    def audio(_, workdir, **_kw):
+        path = Path(workdir) / "normalized.wav"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\1\0" * 16000)
+        return {"path": str(path), "duration_seconds": 1.0}
 
-    def frames(*args, **kwargs):
-        return {"status": "not_applicable", "frames": []}
+    def compress(_, outdir, **_kw):
+        d = Path(outdir) / "media"
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / "small.mkv"
+        p.write_bytes(b"media")
+        return {
+            "path": "media/small.mkv",
+            "kind": "audio",
+            "duration_seconds": 1.0,
+            "size_bytes": 5,
+        }
 
-    def compress(path, outdir, **kwargs):
-        target = Path(outdir) / "media" / "compact.mkv"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"compact")
-        return {"path": "media/compact.mkv", "kind": "audio", "duration_seconds": 10.0,
-                "size_bytes": 7, "profile": {"name": "fixture"}}
+    def speech(*args, **kwargs):
+        calls.append(kwargs["parts"])
+        return {
+            "segments": [
+                {
+                    "id": "s1",
+                    "start": 0.8,
+                    "end": 1.2,
+                    "text": "bridge",
+                    "speaker": "voice-a",
+                    "words": [{"text": "bridge", "start": 0.8, "end": 1.2}],
+                }
+            ],
+            "execution": {"profile": "joint"},
+            "language": "en",
+            "duration_seconds": 3.0,
+        }
 
-    return {"probe_media": probe, "prepare_audio": prepare_audio,
-            "extract_frames": frames, "compress_media": compress}, calls
+    monkeypatch.setattr("video_transcribe.speech_pipeline.run_speech", speech)
+    ops = {"probe_media": probe, "prepare_audio": audio, "compress_media": compress}
+    result = prepare_composite(
+        archive, parent["recording_id"], {}, None, None, media_ops=ops
+    )
+    assert len(calls) == 1 and [p["offset_seconds"] for p in calls[0]] == [
+        0.0,
+        1.0,
+        2.0,
+    ]
+    assert result["transcript_revision"] == 1
+    trans = archive.get(parent["recording_id"])
+    assert len(trans["parts"]) == 3
+    pa = archive.part_archive(parent["recording_id"])
+    first = __import__("json").loads(
+        (pa.directory(trans["parts"][0]["part_id"]) / "transcript.json").read_text()
+    )["segments"]
+    assert first[0]["speaker_scope"] == "meeting"
+    spans = first[0]["words"][0]["media_spans"]
+    assert [s["part_id"] for s in spans] == [p["part_id"] for p in trans["parts"][:2]]
+    assert spans[0]["local_start"] == pytest.approx(0.8)
+    assert spans[0]["local_end"] == pytest.approx(1.0)
+    assert spans[1]["local_start"] == pytest.approx(0.0)
+    assert spans[1]["local_end"] == pytest.approx(0.2)
 
 
-def _composite(tmp_path, count=2):
-    root = tmp_path / "archive"
-    sources = [tmp_path / f"part-{i}.wav" for i in range(count)]
-    for i, source in enumerate(sources): source.write_bytes(f"source-{i}".encode())
-    archive = RecordingArchive(root)
-    manifest = archive.import_files(sources)
-    return archive, manifest
-
-
-def test_composite_failure_resume_reuses_completed_part_and_emits_part_ids(tmp_path):
-    archive, composite = _composite(tmp_path, count=3)
-    media_ops, _ = _media_ops()
-    second_part = composite["parts"][1]["part_id"]
-    third_part = composite["parts"][2]["part_id"]
+def test_composite_resume_reuses_published_revision(tmp_path, monkeypatch):
+    archive = RecordingArchive(tmp_path / "archive")
+    files = [tmp_path / f"r{i}.wav" for i in range(2)]
+    for i, path in enumerate(files):
+        path.write_bytes(f"resume{i}".encode())
+    manifest = archive.import_files(files)
     calls = []
-    fail = {"once": True}
 
-    def runner(stage, source, workdir, options, *, input_data=None, progress=None, cancelled=None):
-        part_id = Path(source).parents[2].name
-        calls.append((part_id, stage))
-        if part_id == second_part and stage == "asr" and fail["once"]:
-            fail["once"] = False
-            raise RuntimeError("middle part failed")
-        if stage == "asr":
-            return {"segments": [{"id": "1", "start": 1.0, "end": 2.0,
-                                  "text": part_id, "speaker": None}],
-                    "language": "en", "duration_seconds": 10.0, "execution": {}}
-        segments = [dict(item) for item in input_data["segments"]]
-        if stage == "diarization":
-            segments[0]["speaker"] = "speaker_1"
-        return {"segments": segments, "execution": {}}
+    def probe(_):
+        return {
+            "kind": "audio",
+            "duration_seconds": 1.0,
+            "streams": [],
+            "date_candidates": [],
+        }
 
-    events = []
-    with pytest.raises(Exception, match="middle part failed"):
-        prepare_recording(archive.root, composite["recording_id"], {}, events.append,
-                          stage_runner=runner, media_ops=media_ops)
-    assert archive.get(composite["recording_id"])["parts"][0]["status"] == "ready", (calls, archive.get(composite["recording_id"])["parts"])
-    assert not any(part_id == third_part for part_id, _ in calls)
-    before_resume = list(calls)
-    result = prepare_recording(archive.root, composite["recording_id"], {}, events.append,
-                               stage_runner=runner, media_ops=media_ops)
-    assert result["status"] == "awaiting_summary"
-    assert calls[:len(before_resume)] == before_resume
-    assert calls.count((composite["parts"][0]["part_id"], "asr")) == 1
-    assert calls.count((second_part, "asr")) == 2
-    assert calls.count((third_part, "asr")) == 1
-    assert any(event.get("part_id") == second_part for event in events)
-    data = json.loads((archive.directory(composite["recording_id"]) / "transcript.json").read_text())
-    assert [segment["start"] for segment in data["segments"]] == [1.0, 11.0, 21.0]
-    assert [segment["local_start"] for segment in data["segments"]] == [1.0, 1.0, 1.0]
-    assert [segment["part_id"] for segment in data["segments"]] == [p["part_id"] for p in composite["parts"]]
+    def audio(_, workdir, **_kw):
+        path = Path(workdir) / "audio.wav"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\0\0" * 16000)
+        return {"path": str(path), "duration_seconds": 1.0}
 
+    def compress(_, outdir, **_kw):
+        path = Path(outdir) / "media" / "c.mkv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+        return {"path": "media/c.mkv", "kind": "audio", "duration_seconds": 1.0}
 
-def test_composite_cancellation_persists_part_progress(tmp_path):
-    archive, composite = _composite(tmp_path)
-    media_ops, _ = _media_ops()
-    calls = []
+    def speech(*_args, **_kwargs):
+        calls.append(1)
+        return {
+            "segments": [
+                {"id": "a", "start": 0.1, "end": 0.3, "text": "hi", "speaker": "v"}
+            ],
+            "execution": {},
+            "duration_seconds": 2.0,
+        }
 
-    def runner(stage, source, workdir, options, *, input_data=None, progress=None, cancelled=None):
-        calls.append(stage)
-        if stage == "asr":
-            return {"segments": [{"id": "1", "start": 0.0, "end": 1.0,
-                                  "text": "words", "speaker": None}],
-                    "language": "en", "duration_seconds": 10.0, "execution": {}}
-        return {"segments": input_data["segments"], "execution": {}}
-
-    events = []
-    cancelled = {"value": False}
-
-    def report(event):
-        events.append(event)
-        if event.get("phase") == "part_complete":
-            cancelled["value"] = True
-
-    with pytest.raises(PipelineFailure, match="cancellation"):
-        prepare_recording(archive.root, composite["recording_id"], {}, report,
-                          lambda: cancelled["value"], stage_runner=runner, media_ops=media_ops)
-    current = archive.get(composite["recording_id"])
-    assert current["parts"][0]["status"] == "ready"
-    assert current["parts"][1]["status"] == "cancelled"
-    assert all(event.get("part_id") for event in events)
-    assert len(calls) == 3
-
-
-def test_repeated_completed_composite_preserves_revision_and_published_summary(tmp_path):
-    archive, composite = _composite(tmp_path)
-    media_ops, _ = _media_ops()
-
-    def runner(stage, source, workdir, options, *, input_data=None, progress=None, cancelled=None):
-        if stage == "asr":
-            return {"segments": [{"id": "1", "start": 1, "end": 2, "text": "words", "speaker": None}],
-                    "language": "en", "duration_seconds": 10.0, "execution": {}}
-        return {"segments": input_data["segments"], "execution": {}}
-
-    first = prepare_recording(archive.root, composite["recording_id"], {}, stage_runner=runner,
-                              media_ops=media_ops)
-    archive.write_summary(composite["recording_id"], "Whole call", first["transcript_revision"], True)
-    revision = archive.get(composite["recording_id"])["transcript_revision"]
-    second = prepare_recording(archive.root, composite["recording_id"], {}, stage_runner=runner,
-                               media_ops=media_ops)
-    assert second["reused_completed_pipeline"] is True
+    monkeypatch.setattr("video_transcribe.speech_pipeline.run_speech", speech)
+    ops = {"probe_media": probe, "prepare_audio": audio, "compress_media": compress}
+    first = prepare_composite(
+        archive, manifest["recording_id"], {}, None, None, media_ops=ops
+    )
+    revision = first["transcript_revision"]
+    second = prepare_composite(
+        archive, manifest["recording_id"], {}, None, None, media_ops=ops
+    )
+    assert calls == [1]
     assert second["transcript_revision"] == revision
-    assert second["manifest"]["stages"]["summary"]["status"] == "ready"
+    assert second["reused_completed_pipeline"] is True
 
 
-def test_direct_composite_uses_parent_settings_and_reuses_shared_part(tmp_path):
-    root = tmp_path / "archive"
-    sources = [tmp_path / f"source-{i}.wav" for i in range(3)]
-    for i, source in enumerate(sources): source.write_bytes(f"source-{i}".encode())
-    archive = RecordingArchive(root)
-    first_group = archive.import_files(sources[:2])
-    (root / "settings.json").write_text(json.dumps({
-        "model_dir": str(tmp_path / "models"), "cache_dir": str(tmp_path / "cache"),
-        "roles": {"asr": {"profile": "qwen", "model_id": "fixture-model"}},
-    }), encoding="utf-8")
-    media_ops, _ = _media_ops()
+def test_joint_gpu_failure_resume_replay_and_cancellation(tmp_path):
+    import json
+    from video_transcribe.models import StageUnavailable
+    from video_transcribe.pipeline import CPUApprovalRequired, prepare_recording
+    from video_transcribe.cli import _read_transcript
+
+    archive = RecordingArchive(tmp_path / "archive")
+    paths = [tmp_path / "a.wav", tmp_path / "b.wav"]
+    for i, path in enumerate(paths):
+        with wave.open(str(path), "wb") as w:
+            w.setparams((1, 2, 16000, 0, "NONE", ""))
+            w.writeframes(bytes([i, 0]) * 16000)
+    item = archive.import_files(paths)
+    rid = item["recording_id"]
+    folder = archive.directory(rid)
     calls = []
-    observed_options = []
+    events = []
+    seen = []
 
-    def runner(stage, source, workdir, options, *, input_data=None, progress=None, cancelled=None):
-        part_id = Path(source).parents[2].name
-        calls.append((part_id, stage))
-        observed_options.append((stage, options))
+    def runner(stage, audio, workdir, options, *, input_data, **kwargs):
+        calls.append((stage, options["device"]))
         if stage == "asr":
-            return {"segments": [{"id": "1", "start": 1, "end": 2, "text": "words", "speaker": None}],
-                    "language": "en", "duration_seconds": 10.0, "execution": {}}
-        return {"segments": input_data["segments"], "execution": {}}
+            assert options["profile"] == "qwen"
+            with wave.open(audio, "rb") as wav:
+                assert wav.getnframes() == 32000
+            return {
+                "segments": [
+                    {
+                        "id": "s",
+                        "text": "abc xyz",
+                        "words": [
+                            {"text": "abc", "start": 0.75, "end": 1.1},
+                            {"text": "xyz", "start": 1.15, "end": 1.5},
+                        ],
+                    }
+                ]
+            }
+        if stage == "diarization":
+            assert options["output_kind"] == "intervals"
+            if options["device"] == "gpu":
+                raise StageUnavailable(stage, "device_unavailable", "GPU lost")
+            return {"intervals": [{"speaker": "arbitrary", "start": 0, "end": 2}]}
+        assert stage == "punctuation"
+        return input_data
 
-    prepare_recording(root, first_group["recording_id"], {}, stage_runner=runner, media_ops=media_ops)
-    asr_call = next(call for call in calls if call[1] == "asr")
-    assert asr_call[0] == first_group["parts"][0]["part_id"]
-    assert calls
-    asr_options = next(options for stage, options in observed_options if stage == "asr")
-    assert asr_options["profile"] == "qwen"
-    assert asr_options["model_root"] == str(tmp_path / "models")
+    def compress(source, folder, **kwargs):
+        seen.append(source)
+        return {
+            "path": "media/" + Path(source).name,
+            "kind": "audio",
+            "duration_seconds": 1.0,
+        }
 
-    second_group = archive.import_files([sources[0], sources[2]])
-    before = len(calls)
-    prepare_recording(root, second_group["recording_id"], {}, stage_runner=runner, media_ops=media_ops)
-    assert len(calls) - before == 3
-    assert calls.count((asr_call[0], "asr")) == 1
+    ops = {
+        "probe_media": lambda path: {
+            "kind": "audio",
+            "duration_seconds": 1.0,
+            "streams": [],
+            "date_candidates": [],
+        },
+        "prepare_audio": lambda path, *a, **kw: {"path": str(path)},
+        "compress_media": compress,
+    }
+    options = {"roles": {"asr": {"profile": "qwen"}}}
+
+    def run(**kwargs):
+        return prepare_recording(
+            archive.root,
+            rid,
+            dict(options),
+            stage_runner=runner,
+            media_ops=ops,
+            progress=events.append,
+            **kwargs,
+        )
+
+    with pytest.raises(PipelineFailure) as cancelled:
+        run(cancelled=lambda: len(seen) == 1)
+    assert cancelled.value.error["code"] == "cancelled"
+    assert archive.get(rid)["parts"][1]["status"] == "cancelled"
+    assert not calls
+    with pytest.raises(CPUApprovalRequired, match="GPU lost"):
+        run()
+    assert not json.loads((folder / "transcript.json").read_text())["segments"]
+    assert archive.get(rid)["transcript_revision"] == 0
+    assert calls == [("asr", "gpu"), ("diarization", "gpu")]
+    assert len(seen) == 2 and any(
+        e.get("part_id") == item["parts"][1]["part_id"] for e in events
+    )
+    options["cpu_approved_stages"] = ["diarization"]
+    result = run()
+    assert result["status"] == "awaiting_summary"
+    assert calls[2:] == [("diarization", "cpu"), ("punctuation", "gpu")]
+    doc = _read_transcript(archive, rid, view="detailed")
+    assert doc["decisions_available"]
+    assert doc["segments"][0]["global_end"] == pytest.approx(1.1)
+    assert doc["segments"][0]["local_end"] == 1
+    assert doc["segments"][1]["local_start"] == pytest.approx(0.15)
+    assert [s["speaker"] for s in doc["segments"]] == ["speaker_1", "speaker_1"]
+    assert [s["words"][0]["decision"]["speaker"] for s in doc["segments"]] == [
+        "speaker_1",
+        "speaker_1",
+    ]
+    archive.write_summary(rid, "summary", doc["transcript_revision"], True)
+    assert run()["manifest"]["stages"]["summary"]["status"] == "ready"
+    archive.delete_media(rid)
+    assert all(not path.exists() for path in seen)
+    options["attribution_policy"] = {"turn_pause": 0.72}
+    options["reprocess"] = True
+    new = run()
+    assert len(calls) == 4
+    assert new["transcript_revision"] > doc["transcript_revision"]
+    assert new["manifest"]["stages"]["summary"]["status"] == "stale"
+    before = json.loads((folder / "transcript.json").read_text())
+    options["roles"]["diarization"] = {"profile": "other"}
+    with pytest.raises(PipelineFailure) as missing:
+        run()
+    assert missing.value.error["part_id"] == item["parts"][0]["part_id"]
+    assert before == json.loads((folder / "transcript.json").read_text())

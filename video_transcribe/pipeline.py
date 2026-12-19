@@ -46,6 +46,52 @@ def _checkpoint(path: Path, fingerprint: str):
     return None
 
 
+def _terminology_instance(archive: RecordingArchive, glossary_root):
+    """Return the optional terminology engine for this source archive."""
+    from .terminology import Terminology
+    engine = Terminology(archive.root)
+    glossary = Terminology(glossary_root).get_glossary()
+    if not glossary:
+        return None
+    if isinstance(glossary, dict) and int(glossary.get("revision", 0) or 0) <= 0:
+        return None
+    return engine
+
+
+def _terminology_status(engine, recording_id):
+    if engine is None:
+        return "ready"
+    value = engine.status(recording_id)
+    if isinstance(value, dict):
+        return str(value.get("status") or "pending")
+    return str(value or "pending")
+
+
+def _finish_terminology(archive, config, recording_id, options, engine, *, prepare=False):
+    """Run or inspect the private stage and publish only its ready boundary."""
+    if engine is None:
+        return None
+    root = options.get("_preparation_cache_root") or config.root
+    glossary_root = Path(root).expanduser().resolve()
+    state = _terminology_status(engine, recording_id)
+    result = None
+    if prepare:
+        result = engine.prepare(recording_id, glossary_root=glossary_root)
+        state = str(result.get("status") if isinstance(result, dict) else result or "pending")
+    manifest = archive.get(recording_id)
+    stages = dict(manifest.get("stages", {}))
+    detail = dict(result) if isinstance(result, dict) else {}
+    detail.pop("recording_id", None)
+    stages["terminology"] = {**(stages.get("terminology") or {}), **detail, "status": state}
+    if state == "ready":
+        stages["pipeline"] = {**(stages.get("pipeline") or {}), "status": "awaiting_summary"}
+    else:
+        stages["pipeline"] = {**(stages.get("pipeline") or {}), "status": "awaiting_terminology"}
+        stages["summary"] = {"status": "pending"}
+    manifest = archive.update(recording_id, stages=stages)
+    return state, manifest
+
+
 def _atomic_text(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
@@ -59,7 +105,7 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
                       stage_runner=None, media_ops: dict | None = None) -> dict:
     """Prepare one recording; stage_runner/media_ops are explicit test seams."""
     from . import media
-    from .models import StageUnavailable, run_stage
+    from .diarization import POLICY_VERSION
     options = dict(options or {})
     runtime_config=options.get("_runtime_config") or {}
     frozen_config=bool(runtime_config)
@@ -68,6 +114,7 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
     config = resolve_config(root, config_file, config_values)
     archive = RecordingArchive(config.root)
     manifest = archive.get(recording_id)
+    starting_transcript_revision = int(manifest.get("transcript_revision", 0))
     if isinstance(manifest.get("parts"), list) and not runtime_config:
         # A composite's child archives have their own roots, so freeze the
         # parent archive's effective model/runtime configuration before
@@ -80,12 +127,26 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
                           "cache_dir": str(config.cache_dir), "model_config": dict(config.values)}
         options["_runtime_config"] = runtime_config
     options.setdefault("_preparation_cache_root", str(config.root))
-    # Composite recordings keep each source in a nested archive. Running the
-    # normal single-recording pipeline there gives every part its own durable
-    # checkpoints and preserves the existing cancellation/CPU-consent rules.
+    # Composite speech is inferred once on the parent timeline.
     if isinstance(manifest.get("parts"), list):
-        return _prepare_composite(archive, recording_id, options, progress, cancelled,
-                                  stage_runner=stage_runner, media_ops=media_ops)
+        from .composite_pipeline import prepare_composite
+        return prepare_composite(archive, recording_id, options, progress, cancelled,
+                                 stage_runner=stage_runner, media_ops=media_ops)
+    glossary_root = Path(options.get("_preparation_cache_root") or config.root).expanduser().resolve()
+    terminology_engine = _terminology_instance(archive, glossary_root)
+    if terminology_engine is not None:
+        from .terminology import Terminology
+        current = archive.get(recording_id)
+        stages = dict(current.get("stages", {}))
+        term_stage = stages.get("terminology", {})
+        glossary_revision = int(Terminology(glossary_root).get_glossary().get("revision", 0))
+        ready_for_current = (term_stage.get("status") == "ready" and
+                             term_stage.get("transcript_revision") == current.get("transcript_revision") and
+                             term_stage.get("glossary_revision") == glossary_revision)
+        if not ready_for_current and term_stage.get("status") not in {"pending", "awaiting_terminology"}:
+            stages["terminology"] = {**term_stage, "status": "pending",
+                                      "transcript_revision": current.get("transcript_revision")}
+            archive.update(recording_id, stages=stages)
     # A previous private preparation may already hold compatible completed
     # work. Copy its package outputs/checkpoints before deciding what to run.
     from .preparation import reuse_staged_part
@@ -93,11 +154,9 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
     manifest = archive.get(recording_id)
     folder = archive.directory(recording_id)
     rel = manifest.get("media", {}).get("path")
-    if not manifest.get("media", {}).get("present") or not rel:
-        raise PipelineFailure("source", {"code": "source_unavailable", "details": "Recording media is unavailable; re-import the source file."})
-    source = folder.joinpath(*Path(rel).parts).resolve(strict=True)
-    if not source.is_file() or not source.is_relative_to(folder.resolve()):
-        raise PipelineFailure("source", {"code": "source_unavailable", "details": "The package media path is invalid or missing."})
+    media_present=bool(manifest.get("media", {}).get("present") and rel)
+    source = folder.joinpath(*Path(rel).parts).resolve() if media_present else None
+    media_present=bool(source and source.is_file() and source.is_relative_to(folder.resolve()))
     source_sha = str(manifest.get("source", {}).get("sha256") or "")
     if not source_sha:
         raise PipelineFailure("source", {"code":"source_identity_missing","details":"Manifest has no immutable source SHA-256 identity."})
@@ -105,7 +164,9 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
     config_bytes = b""
     frozen_model_config=options.get("_frozen_model_config") or (runtime_config.get("model_config") if isinstance(runtime_config,dict) else None)
     config_path = None if frozen_model_config else options.get("model_config") or config.config_file
-    if config_path:
+    if isinstance(config_path, dict):
+        config_bytes = json.dumps(config_path,sort_keys=True,default=str).encode()
+    elif config_path:
         try: config_bytes = Path(config_path).expanduser().resolve().read_bytes()
         except OSError as exc: raise PipelineFailure("configuration", {"code":"configuration_invalid","details":str(exc)}) from exc
     config_hash = hashlib.sha256(config_bytes).hexdigest()
@@ -113,11 +174,21 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
         config_hash = hashlib.sha256((config_hash+json.dumps(config_values,sort_keys=True,ensure_ascii=False,default=str)).encode("utf-8")).hexdigest()
     if frozen_model_config:
         config_hash=hashlib.sha256((config_hash+json.dumps(frozen_model_config,sort_keys=True,ensure_ascii=False,default=str)).encode("utf-8")).hexdigest()
-    pipeline_fp = _fingerprint(source_sha,"pipeline",shared,config_hash=config_hash)
+    pipeline_fp = _fingerprint(source_sha,"pipeline",shared,upstream=POLICY_VERSION,config_hash=config_hash)
     ready_stage=manifest.get("stages",{}).get("pipeline",{})
-    if ready_stage.get("fingerprint")==pipeline_fp and ready_stage.get("status")=="awaiting_summary":
+    if not options.get("reprocess") and ready_stage.get("fingerprint")==pipeline_fp and ready_stage.get("status") in {"awaiting_summary", "awaiting_terminology"}:
+        engine = terminology_engine
+        term_result = _finish_terminology(archive, config, recording_id, options, engine,
+                                          prepare=engine is not None)
+        if term_result and term_result[0] != "ready":
+            return {"recording_id": recording_id, "status": "awaiting_terminology",
+                    "manifest": term_result[1], "transcript_revision": term_result[1].get("transcript_revision"),
+                    "next_action": "resolve_terminology", "reused_completed_pipeline": True}
         shutil.rmtree(folder/"work"/"audio",ignore_errors=True)
         _catalog(config).rebuild()
+        from .preparation import register_prepared_part
+        register_prepared_part(options.get("_preparation_cache_root") or config.root,
+                               archive.root, recording_id, options)
         current=archive.get(recording_id)
         return {"recording_id":recording_id,"status":"awaiting_summary","manifest":current,
                 "transcript_revision":current.get("transcript_revision"),"summary_status":current.get("stages",{}).get("summary",{}).get("status"),
@@ -136,6 +207,32 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
     check_cancel = cancelled or (lambda: False)
     if check_cancel():
         raise PipelineFailure("cancelled", {"code": "cancelled", "details": "Job cancellation requested."})
+    if not media_present or manifest.get("stages",{}).get("compression",{}).get("status")=="ready":
+        from .speech_pipeline import run_speech
+        try:
+            speech=run_speech(archive,recording_id,None,options,source_sha=source_sha,stage_runner=stage_runner,progress=emit,cancelled=check_cancel,preliminary=bool(options.get("_preliminary_asr")))
+        except PipelineFailure as exc:
+            if exc.error.get("code")!="checkpoint_unavailable": raise
+            if not media_present:
+                raise PipelineFailure("source",{"code":"source_unavailable","details":exc.error["details"],"required_stage":exc.stage}) from exc
+        else:
+            if options.get("_preliminary_asr"):
+                return {"recording_id":recording_id,"status":"preliminary_ready","manifest":archive.get(recording_id),"execution":speech["execution"]}
+            archive.write_transcript(recording_id,speech["segments"],execution=speech["execution"],expected_revision=starting_transcript_revision)
+            stages=archive.get(recording_id)["stages"]
+            stages["pipeline"]={"status":"awaiting_summary","fingerprint":pipeline_fp}
+            if stages.get("summary",{}).get("status")!="stale":
+                stages["summary"]={"status":"pending"}
+            current=archive.update(recording_id,stages=stages)
+            term=_finish_terminology(archive,config,recording_id,options,terminology_engine,prepare=True)
+            if term:
+                current=term[1]
+            _catalog(config).rebuild()
+            status=current["stages"]["pipeline"]["status"]
+            return {"recording_id":recording_id,"status":status,"manifest":current,"execution":speech["execution"],
+                    "transcript_revision":current["transcript_revision"],"summary_status":current["stages"]["summary"]["status"],
+                    "reused_speech_checkpoints":True,
+                    "next_action":"resolve_terminology" if status=="awaiting_terminology" else "publish_summary"}
     probe = probe_media(source)
     archive.set_metadata(recording_id, probe)
     normalize_fp = _fingerprint(source_sha,"prepare_audio",{k:v for k,v in shared.items() if k in {"language","threads","audio_options"}},config_hash=config_hash)
@@ -157,77 +254,22 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
     audio_path = Path(audio["path"]).expanduser().resolve()
     if not audio_path.is_file():
         raise PipelineFailure("prepare_audio", {"code": "invalid_audio_output", "details": "Audio preparation did not produce its declared WAV file."})
-    defaults = {"asr": "parakeet", "diarization": "nemotron", "punctuation": "kontur_punctuation"}
-    roles = options.get("roles") or config.values.get("roles") or {}
-    allow_cpu = set(options.get("cpu_approved_stages", []))
-    runner = stage_runner or run_stage
-    previous = None
-    previous_fp = normalize_fp
-    execution = {}
-    stage_results={}
-    asr_result=None
-    for stage in ("asr", "diarization", "punctuation"):
-        if check_cancel():
-            raise PipelineFailure("cancelled", {"code": "cancelled", "details": "Job cancellation requested."})
-        role = dict(roles.get(stage, {})) if isinstance(roles.get(stage, {}), dict) else {}
-        profile_overrides=dict(role.get("profile_overrides") or {})
-        for key in ("model_id","weights","executable","executable_path","model_path","language_model","aligner_dir","adapter_import"):
-            if key in role: profile_overrides[key]=role[key]
-        stage_options = {"device": "cpu" if stage in allow_cpu else "gpu", "profile": role.get("profile", defaults[stage]),
-                         "model_root": str(config.model_dir), "cache_dir": str(config.cache_dir),
-                         "runtime_root": str(shared.get("runtime_root") or config.values.get("runtime_root") or config.cache_dir/"runtimes"),
-                         "model_config": frozen_model_config or options.get("model_config") or (str(config.config_file) if config.config_file else None),
-                         "word_timestamps": stage=="asr" and bool(shared.get("diarization",True)),
-                         **{k:v for k,v in shared.items() if k in {"language","threads","batch_size","compute_type","backend"}},
-                         **{k: v for k, v in role.items() if k != "profile"}}
-        if profile_overrides: stage_options["profile_overrides"]=profile_overrides
-        stage_fp = _fingerprint(source_sha, stage, stage_options, previous_fp, config_hash)
-        checkpoint_path = checkpoints / f"{stage}.json"
-        result = _checkpoint(checkpoint_path, stage_fp)
-        active_manifest=archive.get(recording_id)
-        active_stages=dict(active_manifest.get("stages",{})); active_stages[stage]={"status":"active"}
-        archive.update(recording_id,stages=active_stages)
-        if result is None:
-            emit({"phase": stage, "status": "started"})
-            try:
-                result = runner(stage, str(audio_path), str(work / stage), stage_options,
-                                input_data=previous, progress=emit, cancelled=check_cancel)
-            except StageUnavailable as exc:
-                error = exc.as_dict()
-                active_stages=dict(archive.get(recording_id).get("stages",{})); active_stages[stage]={"status":"awaiting_cpu_approval" if error.get("cpu_approval_required") else "failed","error":error}
-                archive.update(recording_id,stages=active_stages)
-                if error.get("cpu_approval_required") and stage not in allow_cpu:
-                    raise CPUApprovalRequired(stage, error) from exc
-                raise PipelineFailure(stage, error) from exc
-            except Exception as exc:
-                error = {"code": getattr(exc, "code", "stage_failed"), "details": str(exc),
-                         "cpu_approval_required": bool(getattr(exc, "cpu_approval_required", False))}
-                active_stages=dict(archive.get(recording_id).get("stages",{})); active_stages[stage]={"status":"awaiting_cpu_approval" if error.get("cpu_approval_required") else "failed","error":error}
-                archive.update(recording_id,stages=active_stages)
-                if error["cpu_approval_required"] and stage not in allow_cpu:
-                    raise CPUApprovalRequired(stage, error) from exc
-                raise PipelineFailure(stage, error) from exc
-            if not isinstance(result, dict) or not isinstance(result.get("segments"), list):
-                raise PipelineFailure(stage, {"code": "invalid_stage_output", "details": f"{stage} did not return a segments list."})
-            _atomic(checkpoint_path, {"fingerprint": stage_fp, "result": result})
-            emit({"phase": stage, "status": "checkpoint_saved", "checkpoint_path": str(checkpoint_path)})
-        else:
-            emit({"phase": stage, "status": "checkpoint_reused"})
-        active_stages=dict(archive.get(recording_id).get("stages",{})); active_stages[stage]={"status":"ready","fingerprint":stage_fp}
-        archive.update(recording_id,stages=active_stages)
-        execution[stage] = result.get("execution", {})
-        stage_results[stage]=result
-        if stage=="asr": asr_result=result
-        previous = {"segments": result["segments"], "language": result.get("language") or (previous or {}).get("language"),
-                    "duration_seconds": result.get("duration_seconds") or (previous or {}).get("duration_seconds")}
-        previous_fp=stage_fp
-    segments = [dict(segment) for segment in stage_results["punctuation"].get("segments", [])]
-    final_language=previous.get("language") or (asr_result or {}).get("language")
-    final_duration=previous.get("duration_seconds") or (asr_result or {}).get("duration_seconds")
-    archive.write_transcript(recording_id, segments, execution=execution)
+    from .speech_pipeline import run_speech
+    speech = run_speech(archive, recording_id, audio_path, options, source_sha=source_sha,
+                        stage_runner=stage_runner, progress=emit, cancelled=check_cancel,
+                        preliminary=bool(options.get("_preliminary_asr")))
+    segments = [dict(segment) for segment in speech["segments"]]
+    execution = speech["execution"]
+    final_language = speech.get("language")
+    final_duration = speech.get("duration_seconds")
+    if options.get("_preliminary_asr"):
+        return {"recording_id": recording_id, "status": "preliminary_ready", "manifest": archive.get(recording_id),
+                "execution": execution, "transcript_revision": archive.get(recording_id).get("transcript_revision")}
+    archive.write_transcript(recording_id, segments, execution=execution,
+                             expected_revision=starting_transcript_revision)
     frames_result = {"status": "not_applicable", "frames": []}
     if probe.get("kind") == "video":
-        frames_fp=_fingerprint(source_sha,"extract_frames",shared,config_hash=config_hash)
+        frames_fp=_fingerprint(source_sha,"extract_frames",shared.get("frame_options",{}))
         frame_cp=_read(checkpoints/"frames.json",{})
         valid_cp=frame_cp.get("fingerprint")==frames_fp and isinstance(frame_cp.get("result"),dict)
         if valid_cp:
@@ -244,11 +286,11 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
             emit({"phase":"frames","status":"checkpoint_saved","checkpoint_path":str(checkpoints/"frames.json")})
         current=archive.get(recording_id); stages=dict(current.get("stages",{})); stages["frames"]={"status":frames_result.get("status","ready"),"fingerprint":frames_fp}; archive.update(recording_id,stages=stages)
     # Screenshots are now durable; compression always reads the archival package copy.
-    compression_fp=_fingerprint(source_sha,"compress_media",shared,config_hash=config_hash)
+    compression_fp=_fingerprint(source_sha,"compress_media",shared.get("compression_options",{}))
     compression_cp=_read(checkpoints/"compress_media.json",{})
     if compression_cp.get("fingerprint")==compression_fp:
         compressed=compression_cp["result"]
-    elif manifest.get("media",{}).get("profile") and manifest.get("media",{}).get("path") != rel:
+    elif manifest.get("media",{}).get("profile") and manifest.get("stages",{}).get("compression",{}).get("status")=="ready":
         compressed={**manifest["media"],"path":manifest["media"]["path"]}
         _atomic(checkpoints/"compress_media.json",{"fingerprint":compression_fp,"result":compressed})
     else:
@@ -267,6 +309,15 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
     archive.update(recording_id, stages=stages, language=final_language, duration_seconds=final_duration)
     if audio_path.is_file() and audio_path != source and audio_path.is_relative_to(work.resolve()):
         audio_path.unlink()
+    engine = terminology_engine
+    term_result = _finish_terminology(archive, config, recording_id, options, engine, prepare=engine is not None)
+    if term_result and term_result[0] != "ready":
+        current = term_result[1]
+        _catalog(config).rebuild()
+        return {"recording_id": recording_id, "status": "awaiting_terminology", "manifest": current,
+                "execution": execution, "frames": frames_result, "media": compressed,
+                "transcript_revision": current.get("transcript_revision"), "summary_status": "pending",
+                "next_action": "resolve_terminology"}
     catalog = _catalog(config)
     catalog.rebuild()
     from .preparation import register_prepared_part
@@ -276,101 +327,3 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
     return {"recording_id": recording_id, "status": "awaiting_summary", "manifest": current,
             "execution": execution, "frames": frames_result, "media": compressed,
             "transcript_revision": current.get("transcript_revision"), "summary_status": "pending"}
-
-
-def _prepare_composite(archive, recording_id, options, progress, cancelled, *, stage_runner=None, media_ops=None):
-    """Prepare composite parts in order, persisting progress on the parent."""
-    from . import media
-    from .models import StageUnavailable, run_stage
-    manifest = archive.get(recording_id)
-    parts = [dict(part) for part in manifest.get("parts", [])]
-    if len(parts) < 2:
-        raise PipelineFailure("parts", {"code": "invalid_composite", "details": "A composite requires at least two parts."})
-    emit = progress or (lambda _event: None)
-    check_cancel = cancelled or (lambda: False)
-    nested = archive.part_archive(recording_id)
-    def save_parts(updated):
-        archive.update(recording_id, parts=updated)
-    # Keep one options fingerprint across all parts; existing part checkpoints
-    # decide whether a compatible stage can be reused.
-    for index, part in enumerate(parts):
-        parts = [dict(item) for item in archive.get(recording_id).get("parts", [])]
-        part = dict(parts[index])
-        part_id = part.get("part_id")
-        if not part_id:
-            raise PipelineFailure("parts", {"code": "invalid_composite", "details": "A composite part has no part_id."})
-        if check_cancel():
-            part["status"] = "cancelled"
-            parts[index] = part
-            save_parts(parts)
-            raise PipelineFailure("cancelled", {"code": "cancelled", "details": "Job cancellation requested.", "part_id": part_id})
-        part_manifest = nested.get(part_id)
-        from .preparation import reuse_staged_part
-        reuse_staged_part(options.get("_preparation_cache_root") or nested.root,
-                          part_manifest.get("source", {}).get("sha256"), nested,
-                          part_id, options)
-        # A part already processed with these options is recognized by the
-        # normal pipeline fingerprint and returns without rerunning stages.
-        part["status"] = "active"
-        parts[index] = part
-        save_parts(parts)
-        def part_progress(event, *, _part_id=part_id):
-            emit({**event, "part_id": _part_id, "part_index": index + 1, "part_count": len(parts)})
-            current_parts = [dict(item) for item in archive.get(recording_id).get("parts", [])]
-            for item in current_parts:
-                if item.get("part_id") == _part_id:
-                    item["stages"] = dict(nested.get(_part_id).get("stages", {}))
-                    item["status"] = "active"
-            save_parts(current_parts)
-        try:
-            result = prepare_recording(nested.root, part_id, options, part_progress, check_cancel,
-                                       stage_runner=stage_runner, media_ops=media_ops)
-        except Exception as exc:
-            current_parts = [dict(item) for item in archive.get(recording_id).get("parts", [])]
-            for item in current_parts:
-                if item.get("part_id") == part_id:
-                    item["stages"] = dict(nested.get(part_id).get("stages", {}))
-                    item["status"] = "cancelled" if isinstance(exc, PipelineFailure) and exc.error.get("code") == "cancelled" else "failed"
-                    item["error"] = ({"code": exc.error.get("code"), "details": str(exc)}
-                                      if isinstance(exc, PipelineFailure) else {"code": "part_failed", "details": str(exc)})
-            archive.update(recording_id, parts=current_parts)
-            raise
-        current_parts = [dict(item) for item in archive.get(recording_id).get("parts", [])]
-        for item in current_parts:
-            if item.get("part_id") == part_id:
-                item["stages"] = dict(result.get("manifest", {}).get("stages", nested.get(part_id).get("stages", {})))
-                item["status"] = "ready"
-                item.pop("error", None)
-        save_parts(current_parts)
-        emit({"phase": "part_complete", "status": "ready", "part_id": part_id,
-              "part_index": index + 1, "part_count": len(parts)})
-    if check_cancel():
-        raise PipelineFailure("cancelled", {"code": "cancelled", "details": "Job cancellation requested."})
-    signature_data = []
-    for part in archive.get(recording_id).get("parts", []):
-        part_manifest = nested.get(part["part_id"])
-        signature_data.append({"part_id": part["part_id"],
-                               "source_sha256": part_manifest.get("source", {}).get("sha256"),
-                               "pipeline": part_manifest.get("stages", {}).get("pipeline", {}).get("fingerprint"),
-                               "transcript_revision": part_manifest.get("transcript_revision"),
-                               "duration_seconds": part_manifest.get("media", {}).get("duration_seconds")})
-    assembly_signature = hashlib.sha256(json.dumps(signature_data, sort_keys=True, default=str).encode()).hexdigest()
-    current = archive.get(recording_id)
-    saved_assembly = current.get("stages", {}).get("composite_assembly", {})
-    if (saved_assembly.get("fingerprint") == assembly_signature and
-            current.get("stages", {}).get("transcript", {}).get("status") in {"ready", "empty"}):
-        return {"recording_id": recording_id, "status": "awaiting_summary", "manifest": current,
-                "transcript_revision": current.get("transcript_revision"),
-                "summary_status": current.get("stages", {}).get("summary", {}).get("status", "pending"),
-                "parts": [{"part_id": item.get("part_id"), "status": item.get("status")} for item in parts],
-                "reused_completed_pipeline": True}
-    assembled = archive.assemble_parts(recording_id)
-    stages = dict(assembled.get("stages", {}))
-    stages.update({"summary": {"status": "pending"}, "pipeline": {"status": "awaiting_summary"},
-                   "media": {"status": "ready"}, "job": {"status": "awaiting_summary"},
-                   "composite_assembly": {"status": "ready", "fingerprint": assembly_signature}})
-    assembled = archive.update(recording_id, stages=stages)
-    _catalog(resolve_config(archive.root)).rebuild()
-    return {"recording_id": recording_id, "status": "awaiting_summary", "manifest": assembled,
-            "transcript_revision": assembled.get("transcript_revision"), "summary_status": "pending",
-            "parts": [{"part_id": item.get("part_id"), "status": item.get("status")} for item in parts]}
