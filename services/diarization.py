@@ -33,7 +33,7 @@ def run_diarization(wav_path, requested_device="auto") -> dict:
         return result
 
 
-def _run_diarization_device(wav_path, device: dict, resolve_model, cancelled=None) -> dict:
+def _run_diarization_device(wav_path, device: dict, resolve_model, cancelled=None, *, full_attention=False) -> dict:
     model_path = Path(resolve_model())
     info = Path(device["executable"])
     if not info.is_file():
@@ -46,8 +46,9 @@ def _run_diarization_device(wav_path, device: dict, resolve_model, cancelled=Non
     output = Path(output_name)
     selected = device["id"]
     runtime_device = "cpu" if selected == "cpu" else f"{device['backend']}:{device['deviceIndex']}"
+    preset_args = ["--offline"] if full_attention else ["--preset", "v3-offline"]
     command = [str(info), "diarize", str(Path(wav_path).resolve()), "--model", str(model_path),
-               "--device", runtime_device, "--preset", "v3-offline", "--format", "json", "--force",
+               "--device", runtime_device, *preset_args, "--format", "json", "--force",
                "--output", str(output)]
     env = os.environ.copy()
     env["NO_COLOR"] = "1"

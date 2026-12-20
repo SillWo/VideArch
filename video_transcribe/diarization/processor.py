@@ -19,7 +19,7 @@ def _diagnostics(words, count, limit):
     longest = 0.0
     first = last = None
     for w in words:
-        if w["scores"] or w["start"] is None:
+        if w.get("local_scores", w["scores"]) or w["start"] is None:
             first = last = None
             continue
         if last is None or w["start"] > last + 0.001:
@@ -42,6 +42,87 @@ def _diagnostics(words, count, limit):
     )
 
 
+def _score_words(words, intervals, exclusive_intervals, cfg, check):
+    tracks = index(intervals)
+    exclusive = index(exclusive_intervals or [])
+    if set(exclusive[0]) - set(tracks[0]):
+        raise ValueError("exclusive intervals refer to an unknown speaker")
+    channels = sorted(tracks[0], key=lambda s: (tracks[1][s][0], type(s).__name__, s))
+    aliases = {s: f"speaker_{i}" for i, s in enumerate(channels, 1)}
+    for i, w in enumerate(words):
+        if i % 256 == 0:
+            check()
+        (
+            w["scores"],
+            w["margin"],
+            w["overlap"],
+            w["overlap_pairs"],
+            w["activity_order"],
+        ) = measure(w, tracks, exclusive, aliases)
+        w["speaker"], w["reason"] = anchor(w, cfg)
+    contextualize(words, cfg)
+    return aliases
+
+
+def _assemble(words, cfg, count, limit, aliases, *, chain_details=None):
+    turns = make_turns(words, cfg)
+    add_relations(turns, cfg)
+    if [x["word_id"] for t in turns for x in t["words"]] != [
+        w["word_id"] for w in words
+    ]:
+        raise ValueError("turn assembly changed source word order or membership")
+    decisions = []
+    for w in words:
+        d = {
+            k: w[k]
+            for k in (
+                "word_id",
+                "segment_id",
+                "word_index",
+                "speaker",
+                "reason",
+                "overlap",
+                "overlap_pairs",
+                "activity_order",
+                "scores",
+                "margin",
+            )
+        }
+        d["candidates"] = list(w["scores"])
+        d["speaker_ids"] = [int(s[8:]) for s in w["scores"] if s.startswith("speaker_")]
+        if "chain" in w:
+            d.update(
+                chain=w["chain"],
+                window=w.get("window"),
+                local_reason=w.get("local_reason"),
+                local_speaker=w.get("local_speaker"),
+                local_scores=w.get("local_scores", {}),
+            )
+            if chain_details is not None and w["chain"] is not None:
+                detail = chain_details[w["chain"]]
+                if detail["reason"] != "grouped":
+                    d["voice_match"] = detail
+        decisions.append(d)
+    speaker_channels = (
+        {
+            alias: sorted(chain for chain, value in aliases.items() if value == alias)
+            for alias in set(aliases.values())
+        }
+        if chain_details is not None
+        else {alias: channel for channel, alias in aliases.items()}
+    )
+    result = {
+        "segments": turns,
+        "decisions": decisions,
+        "diagnostics": _diagnostics(words, count, limit),
+        "policy_version": POLICY_VERSION,
+        "speaker_channels": speaker_channels,
+    }
+    if chain_details is not None:
+        result["chain_details"] = chain_details
+    return result
+
+
 def process(
     segments,
     intervals,
@@ -61,57 +142,6 @@ def process(
     check()
     cfg = validate(policy)
     words, _ = extract(segments, parts)
-    tracks = index(intervals)
-    exclusive = index(exclusive_intervals or [])
-    if set(exclusive[0]) - set(tracks[0]):
-        raise ValueError("exclusive intervals refer to an unknown speaker")
-    channels = sorted(tracks[0], key=lambda s: (tracks[1][s][0], type(s).__name__, s))
-    aliases = {s: f"speaker_{i}" for i, s in enumerate(channels, 1)}
-    for i, w in enumerate(words):
-        if i % 256 == 0:
-            check()
-        (
-            w["scores"],
-            w["margin"],
-            w["overlap"],
-            w["overlap_pairs"],
-            w["activity_order"],
-        ) = measure(w, tracks, exclusive, aliases)
-        w["speaker"], w["reason"] = anchor(w, cfg)
-    contextualize(words, cfg)
+    aliases = _score_words(words, intervals, exclusive_intervals, cfg, check)
     check()
-    turns = make_turns(words, cfg)
-    add_relations(turns, cfg)
-    if [x["word_id"] for t in turns for x in t["words"]] != [
-        w["word_id"] for w in words
-    ]:
-        raise ValueError("turn assembly changed source word order or membership")
-    decisions = [
-        {
-            **{
-                k: w[k]
-                for k in (
-                    "word_id",
-                    "segment_id",
-                    "word_index",
-                    "speaker",
-                    "reason",
-                    "overlap",
-                    "overlap_pairs",
-                    "activity_order",
-                    "scores",
-                    "margin",
-                )
-            },
-            "candidates": list(w["scores"]),
-            "speaker_ids": [int(s[8:]) for s in w["scores"]],
-        }
-        for w in words
-    ]
-    return {
-        "segments": turns,
-        "decisions": decisions,
-        "diagnostics": _diagnostics(words, len(aliases), speaker_limit),
-        "policy_version": POLICY_VERSION,
-        "speaker_channels": {alias: channel for channel, alias in aliases.items()},
-    }
+    return _assemble(words, cfg, len(aliases), speaker_limit, aliases)

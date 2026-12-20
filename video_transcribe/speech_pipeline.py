@@ -151,6 +151,8 @@ def run_speech(
                 progress=emit,
                 cancelled=is_cancelled,
             )
+        except (pipeline.PipelineFailure, pipeline.CPUApprovalRequired):
+            raise
         except Exception as exc:
             if isinstance(exc, InterruptedError):
                 raise pipeline.PipelineFailure(
@@ -244,7 +246,19 @@ def run_speech(
     # Legacy diarization profiles return segments; the intervals contract is
     # used by updated runners and attributed by the independent CPU package.
     diar_opts = stage_options("diarization", output_kind="intervals")
+    windowed = "wespeaker_model" in diar_opts
+    wespeaker_path = diar_opts.get("wespeaker_model")
+    if windowed and (not isinstance(wespeaker_path, str) or not wespeaker_path.strip()):
+        raise pipeline.PipelineFailure(
+            "diarization",
+            {
+                "code": "configuration_invalid",
+                "details": "roles.diarization.wespeaker_model must be a non-empty local model path.",
+            },
+        )
     diar_key = cache_key("diarization", diar_opts)
+    if windowed:
+        diar_key["windowed_diarization"] = "wespeaker-060-v1"
     from .diarization.candidates import index
 
     def validate_tracks(result):
@@ -266,11 +280,77 @@ def run_speech(
                 },
             ) from exc
 
+    def validate_windows(result):
+        try:
+            if (
+                not isinstance(result, dict)
+                or result.get("schema_version") != 3
+                or not isinstance(result.get("windows"), list)
+                or not result["windows"]
+                or any(key in result for key in ("segments", "intervals", "vectors"))
+            ):
+                raise ValueError(
+                    "Expected schema_version 3 and a non-empty windows list"
+                )
+            import math
+
+            previous = 0.0
+            for i, win in enumerate(result["windows"]):
+                if not isinstance(win, dict) or win.get("i") != i:
+                    raise ValueError("Window indices must be consecutive")
+                raw = [win[k] for k in ("l", "start", "end", "h")]
+                if any(type(x) not in (int, float) for x in raw):
+                    raise ValueError("Window bounds must be numbers")
+                l, start, end, h = raw
+                if not all(math.isfinite(x) for x in (l, start, end, h)) or not (
+                    0 <= l <= start < end <= h
+                ):
+                    raise ValueError("Invalid window bounds")
+                if abs(start - previous) > 1e-8:
+                    raise ValueError("Central regions must be contiguous")
+                previous = end
+                ts = win.get("ts")
+                if not isinstance(ts, list):
+                    raise ValueError("Window ts must be a list")
+                for t in ts:
+                    if (
+                        not isinstance(t, dict)
+                        or type(t.get("speaker")) is not int
+                        or not 1 <= t["speaker"] <= 8
+                    ):
+                        raise ValueError("Invalid window turn")
+                    if type(t.get("start")) not in (int, float) or type(
+                        t.get("end")
+                    ) not in (int, float):
+                        raise ValueError("Turn bounds must be numbers")
+                    a, b = t["start"], t["end"]
+                    if (
+                        not math.isfinite(a)
+                        or not math.isfinite(b)
+                        or not l <= a < b <= h
+                    ):
+                        raise ValueError("Invalid absolute turn bounds")
+            if abs(previous - float(result["windows"][-1]["h"])) > 1e-8:
+                raise ValueError("Invalid final central boundary")
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            raise pipeline.PipelineFailure(
+                "diarization",
+                {
+                    "code": "invalid_stage_output",
+                    "details": f"Invalid diarization windows: {exc}",
+                },
+            ) from exc
+
     dpath = root / "intervals.json"
     dfp = _fp(source_sha, "diarization", diar_key)
     cached = _read(dpath, {})
     dresult = cached.get("result") if cached.get("fingerprint") == dfp else None
-    if not isinstance(dresult, dict) or not any(
+    if windowed:
+        if not isinstance(dresult, dict) or not isinstance(
+            dresult.get("windows"), list
+        ):
+            dresult = None
+    elif not isinstance(dresult, dict) or not any(
         isinstance(dresult.get(k), list) for k in ("intervals", "segments")
     ):
         dresult = None
@@ -283,7 +363,7 @@ def run_speech(
         dresult = None
     if dresult is not None:
         try:
-            validate_tracks(dresult)
+            validate_windows(dresult) if windowed else validate_tracks(dresult)
         except pipeline.PipelineFailure:
             if audio_path is None:
                 raise pipeline.PipelineFailure(
@@ -309,9 +389,25 @@ def run_speech(
                 {"code": "cancelled", "details": "Job cancellation requested."},
             )
         dresult = run(
-            "diarization", audio_path, {"segments": asr_result["segments"]}, diar_opts
+            "diarization",
+            audio_path,
+            None if windowed else {"segments": asr_result["segments"]},
+            diar_opts,
         )
-        if not isinstance(dresult, dict) or not (
+        if windowed:
+            if (
+                not isinstance(dresult, dict)
+                or set(("windows", "execution", "schema_version")) - dresult.keys()
+            ):
+                raise pipeline.PipelineFailure(
+                    "diarization",
+                    {
+                        "code": "invalid_stage_output",
+                        "details": "Windowed diarization must return windows, execution and schema_version.",
+                    },
+                )
+            validate_windows(dresult)
+        elif not isinstance(dresult, dict) or not (
             isinstance(dresult.get("intervals"), list)
             or isinstance(dresult.get("segments"), list)
         ):
@@ -322,7 +418,8 @@ def run_speech(
                     "details": "Diarization must return intervals or legacy segments.",
                 },
             )
-        validate_tracks(dresult)
+        if not windowed:
+            validate_tracks(dresult)
         _atomic(
             dpath,
             {
@@ -335,8 +432,10 @@ def run_speech(
         )
         emit({"phase": "diarization", "status": "checkpoint_saved"})
     mark_ready("diarization", dfp)
-    if isinstance(dresult.get("segments"), list) and not isinstance(
-        dresult.get("intervals"), list
+    if (
+        not windowed
+        and isinstance(dresult.get("segments"), list)
+        and not isinstance(dresult.get("intervals"), list)
     ):
         segments = dresult["segments"]
     else:
@@ -355,21 +454,74 @@ def run_speech(
         if not isinstance(attributed, dict) or not all(
             isinstance(attributed.get(k), list) for k in ("segments", "decisions")
         ):
+            if windowed and audio_path is None:
+                raise pipeline.PipelineFailure(
+                    "speaker_attribution",
+                    {
+                        "code": "checkpoint_unavailable",
+                        "details": "Voice vectors are required but audio is missing.",
+                    },
+                )
             emit({"phase": "speaker_attribution", "status": "started"})
             try:
-                attributed = process(
-                    asr_result["segments"],
-                    dresult.get("intervals", []),
-                    parts=parts,
-                    policy=options.get("attribution_policy"),
-                    exclusive_intervals=dresult.get("exclusive_intervals"),
-                    speaker_limit=dresult.get("execution", {}).get("speaker_limit"),
-                    cancelled=is_cancelled,
-                )
+                if windowed:
+                    from .diarization.meeting import process_windowed
+
+                    vector_execution = {}
+
+                    def vectorize(spans):
+                        response = run(
+                            "diarization",
+                            audio_path,
+                            {"spans": spans},
+                            {**diar_opts, "output_kind": "voice_vectors"},
+                        )
+                        vector_execution.update(
+                            response.get("execution", {})
+                            if isinstance(response, dict)
+                            else {}
+                        )
+                        vectors = (
+                            response.get("vectors")
+                            if isinstance(response, dict)
+                            else None
+                        )
+                        if not isinstance(vectors, dict) or set(
+                            map(int, vectors)
+                        ) != set(spans):
+                            raise ValueError(
+                                "Voice vector keys must match requested spans"
+                            )
+                        return {int(k): v for k, v in vectors.items()}
+
+                    attributed = process_windowed(
+                        asr_result["segments"],
+                        dresult["windows"],
+                        parts=parts,
+                        policy=options.get("attribution_policy"),
+                        cancelled=is_cancelled,
+                        vectorize=vectorize,
+                    )
+                    if isinstance(attributed, dict):
+                        attributed.setdefault("execution", {})["wespeaker"] = (
+                            vector_execution
+                        )
+                else:
+                    attributed = process(
+                        asr_result["segments"],
+                        dresult.get("intervals", []),
+                        parts=parts,
+                        policy=options.get("attribution_policy"),
+                        exclusive_intervals=dresult.get("exclusive_intervals"),
+                        speaker_limit=dresult.get("execution", {}).get("speaker_limit"),
+                        cancelled=is_cancelled,
+                    )
             except InterruptedError as exc:
                 raise pipeline.PipelineFailure(
                     "cancelled", {"code": "cancelled", "details": str(exc)}
                 ) from exc
+            except (pipeline.PipelineFailure, pipeline.CPUApprovalRequired):
+                raise
             except Exception as exc:
                 raise pipeline.PipelineFailure(
                     "speaker_attribution",
@@ -398,6 +550,10 @@ def run_speech(
             "policy_version": POLICY_VERSION,
             "diagnostics": attributed.get("diagnostics", []),
         }
+        if windowed:
+            execution["speaker_attribution"]["wespeaker"] = attributed.get(
+                "execution", {}
+            ).get("wespeaker", {})
         mark_ready("speaker_attribution", afp)
     execution["diarization"] = dresult.get("execution", {})
     # Punctuation runner compatibility is maintained; original ASR metadata is retained by id.

@@ -26,6 +26,7 @@ parakeet = ["onnx-asr==0.12.0"]
 whisper = ["faster-whisper>=1.1.1,<2"]
 nemotron = []
 kontur-punctuation = []
+wespeaker = ["onnx>=1.20,<2"]
 punctuation-export = ["torch>=2.15,<3", "onnx>=1.20,<2", "transformers>=5.22,<6", "safetensors>=0.8,<1"]
 test = ["pytest>=8.3,<9", "jsonschema>=4.22,<5", "build>=1.2,<2"]
 

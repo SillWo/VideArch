@@ -146,6 +146,11 @@ class AsrAdapter(Adapter):
 class NemotronAdapter(Adapter):
     def run_stage(self, stage, source, workdir, options, *, input_data=None, progress=None, cancelled=None):
         _cancelled(cancelled)
+        options = options or {}
+        voice_model = options.get("wespeaker_model")
+        if options.get("output_kind") == "voice_vectors" and voice_model:
+            from .voice_adapter import run_voice_vectors
+            return run_voice_vectors(stage, source, input_data or {}, voice_model, options, cancelled)
         weight = self.profile.get("weights")
         executable = self.profile.get("executable")
         custom_model = Path(weight).expanduser() if weight else None
@@ -159,7 +164,7 @@ class NemotronAdapter(Adapter):
         if custom_executable is not None and not custom_executable.is_file():
             raise StageUnavailable(stage, "dependency_missing", f"Configured Nemotron executable does not exist: {custom_executable}", cpu_approval_required=False)
         from services.diarization import assign_speakers, run_diarization
-        interval_mode = (options or {}).get("output_kind") == "intervals"
+        interval_mode = options.get("output_kind") == "intervals"
         device = (options or {}).get("device", "gpu")
         if device in {"gpu", "cuda", "vulkan"}:
             from services.diarization_runtime import diarization_options, resolve_diarization_device
@@ -206,9 +211,21 @@ class NemotronAdapter(Adapter):
             model_resolver = (lambda: custom_model.resolve()) if custom_model is not None else resolve_diarization_model
             if custom_executable is not None:
                 selected = {**selected, "executable": str(custom_executable.resolve())}
-            result = _run_diarization_device(str(Path(source).expanduser().resolve()), selected,
-                                             model_resolver, cancelled=cancelled)
-            effective = result.get("effectiveDevice", {})
+            if voice_model:
+                from video_transcribe.diarization.windows import run_windows
+                def infer(path):
+                    _cancelled(cancelled)
+                    return _run_diarization_device(path, selected, model_resolver,
+                                                   cancelled=cancelled, full_attention=True)["intervals"]
+                try:
+                    windows = run_windows(source, workdir, infer, cancelled=cancelled, progress=progress)
+                except InterruptedError as exc:
+                    raise StageUnavailable(stage, "cancelled", str(exc), cpu_approval_required=False) from exc
+                effective = selected
+            else:
+                result = _run_diarization_device(str(Path(source).expanduser().resolve()), selected,
+                                                 model_resolver, cancelled=cancelled)
+                effective = result.get("effectiveDevice", {})
             from services.diarization_runtime import MODEL_REVISION, VERSION as runtime_version
             execution = {"model": self.profile.get("model_id"), "runtime": selected.get("executable"),
                          "requested": {"device": device, "device_id": selected.get("id"),
@@ -217,7 +234,11 @@ class NemotronAdapter(Adapter):
                          "profile": (options or {}).get("profile"),
                          "model_revision": MODEL_REVISION if custom_model is None else None,
                          "weights": str(custom_model) if custom_model is not None else weight,
-                         "runtime_version": runtime_version, "speaker_limit": 8}
+                         "runtime_version": runtime_version}
+            if voice_model:
+                execution.update({"window_speaker_limit": 8, "window_seconds": 90, "full_attention": True})
+                return {"windows": windows, "execution": execution, "schema_version": 3}
+            execution["speaker_limit"] = 8
             return {"intervals": result["intervals"], "execution": execution, "schema_version": 2}
         segments = _segments((input_data or {}).get("segments", []))
         from services.asr_engine import _prepare_audio

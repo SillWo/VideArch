@@ -14,6 +14,7 @@ def _boundary(group, w, cfg):
     unknown = w["speaker"] is None
     if unknown and (
         last["reason"] != w["reason"]
+        or last.get("chain") != w.get("chain")
         or set(last["scores"]) != set(w["scores"])
         or last["segment_index"] != w["segment_index"]
     ):
@@ -61,6 +62,17 @@ def _turn(group, number, boundary):
         if w["fallback"]:
             item["timing_unit"] = "segment"
         words.append(item)
+    attribution = dict(
+        status="assigned"
+        if speaker
+        else ("ambiguous" if "ambiguous" in reasons else "unresolved"),
+        reason=reasons[0] if len(reasons) == 1 else "mixed",
+        reasons=reasons,
+        candidates=candidates,
+        overlap=any(w["overlap"] for w in group),
+    )
+    if speaker is None and any(w.get("_windowed") for w in group):
+        attribution["label"] = "Говорящий не определён"
     return dict(
         id=f"turn-{number}",
         start=min(w["start"] for w in group) if first["start"] is not None else None,
@@ -72,15 +84,7 @@ def _turn(group, number, boundary):
         words=words,
         relations=[],
         boundary=boundary,
-        attribution=dict(
-            status="assigned"
-            if speaker
-            else ("ambiguous" if "ambiguous" in reasons else "unresolved"),
-            reason=reasons[0] if len(reasons) == 1 else "mixed",
-            reasons=reasons,
-            candidates=candidates,
-            overlap=any(w["overlap"] for w in group),
-        ),
+        attribution=attribution,
         **({"part_id": first["part_id"]} if first["part_id"] is not None else {}),
     )
 
