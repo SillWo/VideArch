@@ -368,6 +368,13 @@ def _persist_setup_patch(root, runtime_config, patch):
         if not isinstance(base,dict): raise ValueError("Configuration file must contain a JSON object")
     else:
         base=(runtime_config.get("values",{}) if isinstance(runtime_config,dict) else {})
+    asr_patch=(patch.get("roles",{}) if isinstance(patch,dict) else {}).get("asr",{})
+    old_asr=(base.get("roles",{}) if isinstance(base,dict) else {}).get("asr",{})
+    if isinstance(asr_patch,dict) and asr_patch.get("profile")=="gigaam" and isinstance(old_asr,dict) and old_asr.get("profile") not in (None,"gigaam"):
+        clean=dict(base)
+        clean_roles=dict(clean.get("roles",{})); clean_roles.pop("asr",None); clean["roles"]=clean_roles
+        clean.pop("runtime_pythons",None)
+        base=clean
     merged=_deep_merge(base,patch)
     target.parent.mkdir(parents=True,exist_ok=True)
     temp=target.with_name(target.name+f".{os.getpid()}.{threading.get_ident()}.tmp")

@@ -2,11 +2,18 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import urllib.request
 
 import pytest
 
 from scripts.terminology_pilot.runtime import LlamaRuntime
+
+
+@pytest.fixture(autouse=True)
+def fake_processes_do_not_resolve_real_pids(monkeypatch):
+    """Keep synthetic PIDs out of the host process table in these tests."""
+    monkeypatch.setitem(sys.modules, "psutil", None)
 
 
 def test_gpu_proof_requires_real_device_and_full_offload():

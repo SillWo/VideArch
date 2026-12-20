@@ -34,6 +34,8 @@ def test_voice_vectors_calls_extractor_and_normalizes_span_keys(monkeypatch, tmp
     assert result["vectors"] == {3: [[0.1, 0.2]]}
     assert calls["spans"] == {3: [[1, 2]]}
     assert calls["kwargs"]["provider"] == "CUDAExecutionProvider"
+    assert result["execution"]["requested"]["backend"] == "cuda"
+    assert result["execution"]["effective"]["backend"] == "cuda"
 
 
 @pytest.mark.parametrize(

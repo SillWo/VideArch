@@ -278,7 +278,7 @@ def test_relocation_blocks_existing_shared_runtime_inside_archive(tmp_path, monk
     monkeypatch.setenv("VT_PLUGIN_DATA_ROOT", str(state))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-codex-config"))
     archive = tmp_path / "project" / "meeting-archive"
-    runtime = archive / "cache" / "runtimes" / "parakeet"
+    runtime = archive / "cache" / "runtimes" / "gigaam"
     config_path = tmp_path / "legacy-config.json"
     config_path.write_text(json.dumps({"runtime_root": str(runtime.parent),
                                        "runtime_pythons": {"transcribe": str(runtime / "python.exe")},

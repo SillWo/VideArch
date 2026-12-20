@@ -83,6 +83,8 @@ def run_voice_vectors(stage, source, input_data, model_path, options, cancelled=
         "execution": {
             "model": "WeSpeaker ResNet34-LM",
             "provider": provider,
+            "requested": {"backend": "cpu" if options.get("device") == "cpu" else ("directml" if provider == "DmlExecutionProvider" else "cuda")},
+            "effective": {"backend": "cpu" if provider == "CPUExecutionProvider" else ("directml" if provider == "DmlExecutionProvider" else "cuda")},
             "device_id": device_id,
             "sha256": digest,
         },

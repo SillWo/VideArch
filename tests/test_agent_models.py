@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,18 +23,60 @@ class FakeAdapter:
 
 def test_registry_lists_all_five_without_loading_ml_modules():
     profiles = list_profiles()
-    assert {"qwen", "parakeet", "whisper", "nemotron", "kontur_punctuation"} <= set(profiles)
+    assert set(profiles) == {"gigaam", "nemotron", "kontur_punctuation", "gigaam_e2e"}
     assert "torch" not in sys.modules
 
 
-def test_profile_config_selects_weights_and_adapter(monkeypatch, tmp_path):
-    monkeypatch.setattr(adapters, "create_adapter", lambda name, profile: FakeAdapter(profile))
-    cfg = {"profiles": {"fake_asr": {"stage": "asr", "adapter": "fake", "model_id": "custom",
-                                         "weights": "weights.bin", "runtime_python": "current", "backend": "cuda"}}}
-    result = run_stage("asr", "unused", tmp_path, {"profile": "fake_asr", "model_config": cfg, "device": "cpu"},
-                       input_data={"segments": []})
-    assert result["execution"]["model"] == "custom"
-    assert result["execution"]["effective"]["device"] == "cpu"
+def test_voice_vectors_use_isolated_wespeaker_runtime(monkeypatch, tmp_path):
+    from video_transcribe.models import registry
+    profile = registry.PROFILES["nemotron"]
+    monkeypatch.setattr(registry.os, "name", "nt" if os.name == "nt" else "posix")
+    runtime_root = tmp_path / "runtime"
+    path = Path(registry._runtime(profile, {"runtime_root": str(runtime_root)}, "wespeaker"))
+    backend = "directml" if os.name == "nt" else "cuda"
+    leaf = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    assert path == runtime_root / "wespeaker" / backend / leaf
+
+
+def test_voice_vector_stage_routes_through_isolated_worker(monkeypatch, tmp_path):
+    from video_transcribe.models import registry
+    observed = {}
+    def invoke(python, stage, source, workdir, options, **kwargs):
+        observed.update(python=python, stage=stage, options=options)
+        return {"vectors": {"0": [1.0]}}
+    monkeypatch.setattr("video_transcribe.models.worker.invoke_worker", invoke)
+    model_root, runtime_root = tmp_path / "models", tmp_path / "runtime"
+    result = registry.run_stage("diarization", "a.wav", tmp_path, {
+        "profile": "nemotron", "device": "cpu", "output_kind": "voice_vectors",
+        "wespeaker_model": str(model_root / "wespeaker" / "wespeaker.onnx"),
+        "model_root": str(model_root), "runtime_root": str(runtime_root),
+        "runtime_python": "current",
+    }, input_data={"spans": {0: [0.0, 1.0]}})
+    backend = "directml" if os.name == "nt" else "cuda"
+    leaf = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    assert Path(observed["python"]) == runtime_root / "wespeaker" / backend / leaf
+    assert observed["stage"] == "diarization"
+    assert result["vectors"] == {"0": [1.0]}
+    configured = tmp_path / "custom-python.exe"
+    registry.run_stage("diarization", "a.wav", tmp_path, {
+        "profile": "nemotron", "device": "cpu", "output_kind": "voice_vectors",
+        "wespeaker_model": str(model_root / "wespeaker" / "wespeaker.onnx"),
+        "wespeaker_runtime_python": str(configured),
+        "model_root": str(model_root), "runtime_root": str(runtime_root),
+    }, input_data={"spans": {0: [0.0, 1.0]}})
+    assert Path(observed["python"]) == configured
+
+
+def test_gigaam_profile_and_runtime_dispatch_are_declarative_and_lazy(monkeypatch, tmp_path):
+    from video_transcribe.models import registry
+    assert registry._profile("asr", {})[0]["profile"] == "gigaam"
+    profile = registry.PROFILES["gigaam"]
+    assert (profile["model_id"], profile["weights"], profile["adapter"]) == ("gigaam-v4-ctc", "gigaam-v4-ctc", "gigaam")
+    expected_backend = "directml" if os.name == "nt" else "cuda"
+    assert profile["backend"] == expected_backend
+    path = registry._runtime(profile, {"runtime_root": str(tmp_path), "device": "cpu"}, "transcribe")
+    leaf = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    assert Path(path) == tmp_path / "asr" / f"gigaam-{expected_backend}" / leaf
 
 
 def test_nemotron_gpu_rejects_cpu_resolution_before_inference(monkeypatch, tmp_path):
@@ -126,106 +169,6 @@ def test_custom_nemotron_runtime_resolves_without_installed_pinned_executable(mo
     assert selected["deviceIndex"] == 0
 
 
-def test_whisper_cpp_adapter_forwards_custom_executable(monkeypatch, tmp_path):
-    seen = {}
-    class Model:
-        executable = "custom-whisper.exe"
-        def __init__(self, model_name, **kwargs): seen.update(model_name=model_name, **kwargs)
-        def transcribe(self, *_args, **_kwargs):
-            from services.whisper_cpp import WhisperCppSegment
-            return [WhisperCppSegment(0, 1, "hello")], SimpleNamespace(language="en")
-    monkeypatch.setattr("services.whisper_cpp.WhisperCppModel", Model)
-    result = adapters.AsrAdapter({"model_id": "whisper-cpp", "weights": "small",
-                                  "executable": str(tmp_path / "custom-whisper.exe"),
-                                  "backend": "vulkan"}).run_stage(
-        "asr", "input.wav", tmp_path, {"device": "gpu", "backend": "vulkan"})
-    assert seen["executable"] == str(tmp_path / "custom-whisper.exe")
-    assert result["segments"][0]["text"] == "hello"
-
-
-def test_strict_qwen_gpu_alignment_failure_never_retries_cpu(monkeypatch):
-    class Model:
-        effective_device = "vulkan"
-        def __init__(self, *args, **kwargs):
-            assert kwargs["allow_cpu_fallback"] is False
-            assert kwargs["verify_gpu"] is True
-        def transcribe(self, *args, **kwargs):
-            raise StageUnavailable("asr", "device_unavailable", "GPU failed")
-    monkeypatch.setattr("services.asr_engine.NewAsrModel", Model)
-    with pytest.raises(StageUnavailable):
-        adapters.AsrAdapter({"model_id": "qwen3-asr-1.7b"}).run_stage(
-            "asr", "audio.wav", ".", {"device": "vulkan"})
-
-
-def test_strict_qwen_alignment_failure_does_not_call_cpu_worker(monkeypatch):
-    from services.asr_engine import NewAsrModel
-    from services.task_errors import TaskFailure
-    model = NewAsrModel("qwen3-asr-1.7b", "cuda", allow_cpu_fallback=False)
-    calls = []
-    monkeypatch.setattr("services.asr_engine._prepare_audio", lambda _src, _workspace: Path("audio.wav"))
-    # A worker error is raised on the CUDA align invocation; assert no second CPU attempt.
-    def run_alignment(mode, *_args, **kwargs):
-        calls.append((mode, kwargs.get("device")))
-        if mode == "transcribe":
-            return {"segments": [{"start": 0, "end": 1, "text": "hi"}], "language": "ru", "duration": 1,
-                    "effective_device": "cuda", "effective_backend": "cuda", "precision": "F16"}
-        raise TaskFailure("alignment GPU failed", "device_error", stage="alignment")
-    monkeypatch.setattr(model, "_run_worker", run_alignment)
-    with pytest.raises(TaskFailure):
-        model.transcribe("audio.wav", language="ru", word_timestamps=True)
-    assert calls == [("transcribe", None), ("align", "cuda")]
-
-
-def test_explicit_cpu_is_passed_as_authorized_device(monkeypatch):
-    seen = {}
-    class Model:
-        effective_device = "cpu"
-        effective_backend = "fake cpu"
-        diagnostics = {}
-        def __init__(self, model_id, device, **kwargs):
-            seen.update(device=device, fallback=kwargs["allow_cpu_fallback"], verify=kwargs["verify_gpu"])
-        def transcribe(self, *args, **kwargs):
-            from services.asr_engine import WorkerStats
-            return [], WorkerStats("ru", 1.0, 3.0)
-    monkeypatch.setattr("services.asr_engine.NewAsrModel", Model)
-    result = adapters.AsrAdapter({"model_id": "qwen3-asr-1.7b"}).run_stage(
-        "asr", "audio.wav", ".", {"device": "cpu"})
-    assert seen == {"device": "cpu", "fallback": True, "verify": False}
-    assert result["execution"]["effective"]["device"] == "cpu"
-
-
-def test_custom_asr_paths_and_phase_runtimes_reach_worker_cli(monkeypatch, tmp_path):
-    from services.asr_engine import NewAsrModel
-
-    captured = []
-    class StopBeforeWorker:
-        def __init__(self, command, **_kwargs):
-            captured.append(command)
-            raise RuntimeError("captured worker command")
-
-    monkeypatch.setattr("services.asr_engine.subprocess.Popen", StopBeforeWorker)
-    paths = {name: str(tmp_path / name) for name in ("qwen.gguf", "parakeet", "lang.gguf", "aligner")}
-    model = NewAsrModel("parakeet-tdt-0.6b-v3", "directml", allow_cpu_fallback=False,
-                        verify_gpu=True, runtime_pythons_override={
-                            "transcribe": "D:/runtime/asr/python.exe", "language-id": "D:/runtime/native/python.exe",
-                            "aligner": "D:/runtime/align/python.exe"},
-                        model_path_override=paths["qwen.gguf"], model_dir_override=paths["parakeet"],
-                        language_model_override=paths["lang.gguf"], aligner_dir_override=paths["aligner"])
-    phases = [("transcribe", "--model-dir", paths["parakeet"]),
-              ("language-id", "--language-model", paths["lang.gguf"]),
-              ("align", "--aligner-dir", paths["aligner"])]
-    for mode, flag, value in phases:
-        with pytest.raises(RuntimeError, match="captured worker command"):
-            model._run_worker(mode, Path("input.wav"), tmp_path, language="ru",
-                              segments_path=Path("segments.json") if mode == "align" else None,
-                              device="directml" if mode == "transcribe" else "vulkan" if mode == "language-id" else "cpu")
-        command = captured[-1]
-        assert Path(command[0]).as_posix().lower() == {"transcribe": "d:/runtime/asr/python.exe",
-                                                       "language-id": "d:/runtime/native/python.exe",
-                                                       "align": "d:/runtime/align/python.exe"}[mode]
-        assert command[command.index(flag) + 1] == value
-
-
 def test_migraphx_is_canonical_provider_and_fused_kernel_is_gpu_proof(monkeypatch):
     from video_transcribe.models.punctuation_onnx import available_provider, validate_profile
     class Ort:
@@ -237,40 +180,6 @@ def test_migraphx_is_canonical_provider_and_fused_kernel_is_gpu_proof(monkeypatc
         "provider": "MIGraphXExecutionProvider", "op_name": "MIGraphXKernel"}}],
         "MIGraphXExecutionProvider")
     assert proof["gpu_heavy_op_count"] == 1
-
-
-def test_default_parakeet_runtime_uses_linux_migraphx_and_native_vulkan(monkeypatch):
-    import video_transcribe.models.registry as registry
-    from video_transcribe.models.registry import PROFILES, _runtime
-    from services import asr_resources
-
-    calls = []
-    monkeypatch.setattr(asr_resources, "runtime_python",
-                        lambda kind, backend: calls.append((kind, backend)) or Path(f"/runtime/{kind}-{backend}/python"))
-    profile = dict(PROFILES["parakeet"])
-
-    monkeypatch.setattr(registry.sys, "platform", "linux")
-    _runtime(profile, {}, "transcribe")
-    _runtime(profile, {}, "language-id")
-    _runtime(profile, {}, "devices")
-    assert calls == [("parakeet", "migraphx"), ("native", "vulkan"), ("native", "vulkan")]
-
-    dispatched = {}
-    monkeypatch.setattr("video_transcribe.models.worker.invoke_worker",
-                        lambda python, stage, source, workdir, options, **_kwargs:
-                        dispatched.update(python=python, stage=stage, options=options) or {"segments": []})
-    registry.run_stage("asr", "input.wav", ".", {"profile": "parakeet"})
-    assert dispatched["options"]["backend"] == "migraphx"
-    assert dispatched["options"]["_resolved_runtime_pythons"]["transcribe"].replace("\\", "/").endswith(
-        "parakeet-migraphx/python")
-
-    calls.clear()
-    monkeypatch.setattr(registry.sys, "platform", "win32")
-    _runtime(profile, {}, "transcribe")
-    _runtime(profile, {}, "language-id")
-    assert calls == [("parakeet", "directml"), ("native", "vulkan")]
-    assert asr_resources._native_language_id_backend("migraphx") == "vulkan"
-    assert asr_resources._native_language_id_backend("directml") == "vulkan"
 
 
 def test_punctuation_preserves_segment_identity_timing_and_speaker(monkeypatch):
@@ -340,6 +249,7 @@ def test_onnx_punctuation_keeps_original_protected_token_spelling(monkeypatch, t
 
     fake_ort = SimpleNamespace(get_available_providers=lambda: ["MIGraphXExecutionProvider"])
     monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "tokenizers", SimpleNamespace(Tokenizer=object))
     tokenizer, session = Tokenizer(), Session()
     monkeypatch.setattr("video_transcribe.models.punctuation_onnx._cached_runtime",
                         lambda *_args, **_kwargs: ({"session": session, "tokenizer": tokenizer,
@@ -377,41 +287,6 @@ def test_cpu_failure_is_structured_and_requires_approval():
     error = StageUnavailable("asr", "device_unavailable", "GPU absent")
     assert error.as_dict() == {"stage": "asr", "code": "device_unavailable", "details": "GPU absent",
                                "cpu_approval_required": True}
-
-
-def test_gpu_asr_worker_requests_and_requires_actual_gpu_verification(monkeypatch, tmp_path):
-    import io
-    from services.asr_engine import NewAsrModel
-    from services.task_errors import TaskFailure
-    import services.asr_engine as engine
-
-    def run_with_proof(verified):
-        captured = {}
-        class FakeProcess:
-            def __init__(self, command, **_kwargs):
-                captured["command"] = command
-                self.stdout = io.StringIO("")
-                self.returncode = None
-                output = Path(command[command.index("--output") + 1])
-                output.write_text(json.dumps({"ok": True, "segments": [], "effective_device": "cuda",
-                    "effective_backend": "CUDA", "precision": "F16", "diagnostics": {"gpu_verified": verified}}),
-                    encoding="utf-8")
-            def wait(self): self.returncode = 0; return 0
-            def poll(self): return self.returncode
-        model = NewAsrModel("qwen3-asr-1.7b", "cuda", verify_gpu=True)
-        with monkeypatch.context() as m:
-            m.setattr(engine, "runtime_python", lambda *_args: Path(sys.executable))
-            m.setattr(engine.subprocess, "Popen", FakeProcess)
-            if verified:
-                model._run_worker("transcribe", Path("input.wav"), tmp_path)
-            else:
-                with pytest.raises(TaskFailure) as failure:
-                    model._run_worker("transcribe", Path("input.wav"), tmp_path)
-                assert failure.value.code == "device_error"
-        assert "--verify-gpu" in captured["command"]
-
-    run_with_proof(True)
-    run_with_proof(False)
 
 
 def test_worker_json_subprocess_contract_from_arbitrary_workdir(tmp_path):

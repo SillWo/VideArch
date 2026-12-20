@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from .models.registry import _configuration, PROFILES
 
 from .archive import _atomic, _read
@@ -53,7 +54,20 @@ def run_speech(
         from .models import run_stage
 
         runner = run_stage
-    roles = options.get("roles") or config.values.get("roles") or {}
+    explicit_roles = isinstance(options.get("roles"), dict)
+    roles = dict(config.values.get("roles") or {})
+    persisted_asr = roles.get("asr")
+    if isinstance(persisted_asr, dict) and persisted_asr.get("profile") not in (None, "gigaam"):
+        roles.pop("asr", None)
+    request_asr = (options.get("roles") or {}).get("asr") if isinstance(options.get("roles"), dict) else None
+    if isinstance(request_asr, dict) and request_asr.get("profile") not in (None, "gigaam"):
+        raise pipeline.PipelineFailure("asr", {"code": "configuration_invalid", "details": "Only GigaAM is supported for ASR."})
+    if explicit_roles:
+        for key, value in options["roles"].items():
+            if isinstance(value, dict) and isinstance(roles.get(key), dict):
+                roles[key] = {**roles[key], **value}
+            else:
+                roles[key] = value
     runtime = (
         options.get("_runtime_config")
         if isinstance(options.get("_runtime_config"), dict)
@@ -68,7 +82,7 @@ def run_speech(
     )
     allow_cpu = set(options.get("cpu_approved_stages", []))
     defaults = {
-        "asr": "parakeet",
+        "asr": "gigaam",
         "diarization": "nemotron",
         "punctuation": "kontur_punctuation",
     }
@@ -85,14 +99,20 @@ def run_speech(
             "executable_path",
             "model_path",
             "language_model",
-            "aligner_dir",
             "adapter_import",
         ):
             if key in role:
                 overrides[key] = role[key]
+        selected_asr = (roles.get("asr", {}) or {}).get("profile", defaults["asr"])
+        punctuation_default = "kontur_punctuation"
+        # GigaAM's E2E transcript already carries punctuation. Keep the
+        # punctuation stage and its checkpoint contract, using the identity
+        # adapter unless a punctuation role was explicitly configured.
+        if selected_asr == "gigaam" and not roles.get("punctuation"):
+            punctuation_default = "gigaam_e2e"
         result = {
             "device": "cpu" if stage in allow_cpu else "gpu",
-            "profile": role.get("profile", defaults[stage]),
+            "profile": role.get("profile", punctuation_default if stage == "punctuation" else defaults[stage]),
             "model_root": str(runtime.get("model_dir") or config.model_dir),
             "cache_dir": str(runtime.get("cache_dir") or config.cache_dir),
             "runtime_root": str(
@@ -112,12 +132,20 @@ def run_speech(
                 k: v
                 for k, v in role.items()
                 if k not in {"profile", "profile_overrides"}
+                and not (stage == "diarization" and role.get("wespeaker_enabled") is False and k == "wespeaker_model")
+                and (stage != "asr" or k in {"model_id", "weights", "runtime_pythons", "runtime_python", "backend"})
             },
         }
         if overrides:
             result["profile_overrides"] = overrides
         if output_kind:
             result["output_kind"] = output_kind
+        if stage == "diarization" and output_kind == "intervals" and role.get("wespeaker_enabled") is not False:
+            if "wespeaker_model" in role and not str(role["wespeaker_model"]).strip():
+                raise pipeline.PipelineFailure("diarization", {"code": "configuration_invalid", "details": "Configured WeSpeaker model path is empty."})
+            result["wespeaker_model"] = role.get("wespeaker_model") or str(Path(result["model_root"]) / "wespeaker" / "wespeaker.onnx")
+        if stage == "diarization" and output_kind == "voice_vectors" and role.get("wespeaker_runtime_python"):
+            result["wespeaker_runtime_python"] = role["wespeaker_runtime_python"]
         result["device"] = "cpu" if stage in allow_cpu else "gpu"
         return result
 
@@ -567,9 +595,10 @@ def run_speech(
         if cached.get("fingerprint") == punct_fp
         else []
     )
-    # Kontur consumes one text at a time. Cache text only, never the old
-    # attribution, coordinates, or segment ID. Other adapters may use context.
-    independent = punct_opts["profile"] == "kontur_punctuation"
+    # Kontur and GigaAM's built-in punctuation process each text independently
+    # of the other segments. Cache their text outputs only, never old
+    # attribution, coordinates, or IDs. Other adapters may use segment context.
+    independent = punct_opts["profile"] in {"kontur_punctuation", "gigaam_e2e"}
     by_text = {
         x["input_text"]: x["text"]
         for x in old

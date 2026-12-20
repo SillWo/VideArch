@@ -1,3 +1,0 @@
-transcribe-cpp==0.4.1
-transcribe-cpp-native==0.4.1
-numpy==2.4.4

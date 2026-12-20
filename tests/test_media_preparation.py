@@ -163,6 +163,8 @@ def test_failed_staging_group_caches_completed_part_for_later_composite(tmp_path
         with wave.open(str(source), "wb") as w:
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(bytes([i, 0]) * 16000)
     staged = prepare_media_files(root, sources, start_worker=False)
+    (root / "settings.json").write_text(
+        json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     manager = JobManager(root)
     part_ids = staged["recording_ids"]
     calls = []

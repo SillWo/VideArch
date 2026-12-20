@@ -80,20 +80,20 @@ def test_project_metadata_declares_portable_minimal_runtime() -> None:
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = metadata["project"]
     assert project["name"] == "video-transcribe-agent"
-    assert project["version"] == "0.4.1"
+    assert project["version"] == "0.5.0"
     assert project["requires-python"] == ">=3.12"
     assert project["scripts"]["video-transcribe"] == "video_transcribe.cli:main"
     dependencies = "\n".join(project["dependencies"]).lower()
     assert "mcp" in dependencies and "pillow" in dependencies and "onnxruntime" in dependencies
     assert all(package not in dependencies for package in ("fastapi", "electron", "obs", "rapidocr"))
     extras = project["optional-dependencies"]
-    assert {"qwen", "parakeet", "whisper", "nemotron", "kontur-punctuation"}.issubset(extras)
+    assert {"gigaam", "nemotron", "wespeaker", "e5", "kontur-punctuation"}.issubset(extras)
 
 
 def test_plugin_manifests_match_official_schemas_and_marketplace_paths() -> None:
     manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     mcp = json.loads((PLUGIN / "mcp.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "0.4.1"
+    assert manifest["version"] == "0.5.0"
     onboarding = manifest["extensions"]["com.openai"]["onboardingSkill"]
     assert onboarding.startswith("./") and ".." not in onboarding.split("/")
     assert (PLUGIN / onboarding[2:]).is_file()
@@ -141,13 +141,14 @@ def test_plugin_build_is_a_complete_root_installable_zip(tmp_path: Path) -> None
         assert "video_transcribe/preparation.py" in wheel_files
         assert "video_transcribe/inspection.py" in wheel_files
         assert "services/asr_engine.py" in wheel_files
+        assert "video_transcribe/models/gigaam.py" in wheel_files
+        assert "video_transcribe/models/adapters.py" in wheel_files
+        assert "services/diarization_runtime.py" in wheel_files
+        assert "video_transcribe/models/wespeaker_setup.py" in wheel_files
         assert any(name.startswith("utils/") and name.endswith(".py") for name in wheel_files)
         requirements = {name.rsplit("/", 1)[-1] for name in wheel_files
                         if ".data/data/share/video-transcribe/" in name}
-        assert {"requirements-asr-native.txt", "requirements-asr-native-cuda.txt",
-                "requirements-asr-parakeet.txt", "requirements-asr-parakeet-cuda.txt",
-                "requirements-asr-parakeet-directml.txt", "requirements-asr-aligner.txt",
-                "requirements-asr-aligner-cuda.txt", "requirements-postprocess.txt"}.issubset(requirements)
+        assert requirements == {"requirements-postprocess.txt"}
     unpacked = tmp_path / "unzipped-anywhere"
     with zipfile.ZipFile(output) as package:
         package.extractall(unpacked)
@@ -176,8 +177,7 @@ def test_wheel_installs_and_cli_help_runs_outside_checkout(tmp_path: Path) -> No
                       cwd=tmp_path, env=clean_environment)
     assert installed.returncode == 0, installed.stderr
     installed_requirements = environment / "share" / "video-transcribe"
-    assert (installed_requirements / "requirements-asr-native.txt").is_file()
-    assert (installed_requirements / "requirements-asr-parakeet-directml.txt").is_file()
+    assert (installed_requirements / "requirements-postprocess.txt").is_file()
     invocation = _run([str(executable), "--help"], cwd=tmp_path, env=clean_environment)
     assert invocation.returncode == 0, invocation.stderr
     assert "usage:" in invocation.stdout.lower()
@@ -531,7 +531,7 @@ def test_version_and_native_installers_are_packaged() -> None:
 
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     plugin = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == plugin["version"] == "0.4.1"
+    assert metadata["project"]["version"] == plugin["version"] == "0.5.0"
     native_files = {"install.ps1", "install.sh"}
     assert native_files.issubset({path.name for path in PLUGIN.iterdir() if path.is_file()})
     # The plugin builder copies the complete plugin tree into its ZIP package.

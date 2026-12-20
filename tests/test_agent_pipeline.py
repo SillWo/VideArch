@@ -11,6 +11,7 @@ from video_transcribe.pipeline import CPUApprovalRequired, prepare_recording
 def _environment(tmp_path, kind="audio", runners=None, media_overrides=None):
     source=tmp_path/"original.mp4"; source.write_bytes(b"caller-original")
     archive=RecordingArchive(tmp_path/"archive"); manifest=archive.import_file(source,title="Pipeline")
+    (archive.root / "settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     calls=[]; media_calls=[]
     def probe(path):
         media_calls.append(("probe",str(path)))
@@ -36,7 +37,7 @@ def _environment(tmp_path, kind="audio", runners=None, media_overrides=None):
         if stage=="asr": return {"segments":[{"id":"s1","start":2,"end":3,"text":"words","speaker":None}],"language":"ru","duration_seconds":12,"execution":{"device":options["device"]}}
         segments=[dict(s) for s in input_data["segments"]]
         if stage=="diarization": segments[0]["speaker"]="speaker_1"
-        else: segments[0]["text"]+="!"
+        elif options.get("profile") != "gigaam_e2e": segments[0]["text"]+="!"
         return {"segments":segments,"execution":{"device":options["device"]}}
     media={"probe_media":probe,"prepare_audio":prepare_audio,"extract_frames":extract_frames,"compress_media":compress}
     media.update(media_overrides or {})
@@ -48,7 +49,8 @@ def test_pipeline_stage_order_shared_timeline_pending_summary_and_catalog_visibi
     original=external.read_bytes()
     result=prepare_recording(archive.root,m["recording_id"],{"language":"ru","threads":2},stage_runner=runner,media_ops=media)
     assert [c[0] for c in calls]==["asr","diarization","punctuation"]
-    assert calls[0][1]["device"]=="gpu" and calls[0][1]["profile"]=="parakeet"
+    assert calls[0][1]["device"]=="gpu" and calls[0][1]["profile"]=="gigaam"
+    assert calls[2][1]["profile"]=="gigaam_e2e"
     assert calls[0][1]["word_timestamps"] is True and calls[0][1]["language"]=="ru"
     assert calls[1][2]["segments"][0]["start"]==2
     assert calls[2][2]["segments"][0]["speaker"]=="speaker_1"
@@ -56,11 +58,27 @@ def test_pipeline_stage_order_shared_timeline_pending_summary_and_catalog_visibi
     assert result["status"]=="awaiting_summary"
     current=archive.get(m["recording_id"]); folder=archive.directory(m["recording_id"])
     segment=json.loads((folder/"transcript.json").read_text())["segments"][0]
-    assert (segment["start"],segment["end"],segment["speaker"],segment["text"])==(2,3,"speaker_1","words!")
+    assert (segment["start"],segment["end"],segment["speaker"],segment["text"])==(2,3,"speaker_1","words")
     assert current["stages"]["summary"]["status"]=="pending"
     assert (folder/"work"/"audio"/"normalized.wav").exists() is False
     assert external.read_bytes()==original
     assert Catalog(archive.root).search("words",mode="text")["results"][0]["recording_id"]==m["recording_id"]
+
+
+def test_gigaam_builtin_punctuation_preserves_text_and_explicit_kontur_is_kept(tmp_path):
+    from video_transcribe.models.adapters import create_adapter
+    adapter=create_adapter("gigaam_e2e",{"model_id":"gigaam-v4-ctc","backend":"builtin"})
+    text="Already punctuated!"
+    result=adapter.run_stage("punctuation",None,None,{},input_data={"segments":[{"id":"u","text":text,"speaker":None}]})
+    assert result["segments"][0]["text"]==text
+    assert result["execution"]["effective"]["role"]=="asr_embedded_punctuation"
+
+    archive,m,*rest=_environment(tmp_path)
+    source,calls,mc,runner,media=rest
+    prepare_recording(archive.root,m["recording_id"],{"roles":{"punctuation":{"profile":"kontur_punctuation"}}},stage_runner=runner,media_ops=media)
+    assert calls[0][1]["profile"]=="gigaam"
+    assert calls[2][1]["profile"]=="kontur_punctuation"
+    assert calls[2][2]["segments"][0]["text"]=="words"
 
 
 def test_pipeline_reuses_completed_pipeline_without_revision_or_compression(tmp_path):
@@ -112,10 +130,10 @@ def test_job_runtime_configuration_reaches_model_adapter(tmp_path,monkeypatch):
     snapshot={"config_file":None,"model_dir":str(tmp_path/"frozen-models"),"cache_dir":str(tmp_path/"frozen-cache"),
               "values":{"model_dir":str(tmp_path/"frozen-models"),"cache_dir":str(tmp_path/"frozen-cache"),
                         "runtime_root":str(tmp_path/"frozen-runtimes"),
-                        "roles":{"asr":{"profile":"parakeet","model":"test-asr"},
-                                 "diarization":{"profile":"nemotron","weights":"pinned-nemo.gguf","executable":"nemo-speech"}}}}
+                        "roles":{"asr":{"profile":"gigaam","model":"test-asr"},
+                                 "diarization":{"profile":"nemotron","weights":"pinned-nemo.gguf","executable":"nemo-speech","wespeaker_enabled":False}}}}
     prepare_recording(archive.root,m["recording_id"],{"_runtime_config":snapshot},stage_runner=runner,media_ops=media)
-    assert observed[0][:3]==("asr","parakeet",str(tmp_path/"frozen-models"))
+    assert observed[0][:3]==("asr","gigaam",str(tmp_path/"frozen-models"))
     assert observed[1][3]=={"weights":"pinned-nemo.gguf","executable":"nemo-speech"}
     import video_transcribe.models.registry as registry
     resolved=[]
@@ -134,12 +152,12 @@ def test_queued_file_configuration_is_frozen_after_source_file_changes(tmp_path,
     from video_transcribe.jobs import JobManager
     config_file=tmp_path/"trusted.json"
     model_root=tmp_path/"models-original"
-    config_file.write_text(json.dumps({"model_dir":str(model_root),"roles":{"asr":{"profile":"qwen","weights":"weights-original.gguf"}}}),encoding="utf-8")
+    config_file.write_text(json.dumps({"model_dir":str(model_root),"roles":{"asr":{"profile":"gigaam","weights":"weights-original.gguf"},"diarization":{"wespeaker_enabled":False}}}),encoding="utf-8")
     archive,m,source,calls,mc,base_runner,media=_environment(tmp_path)
     job=JobManager(archive.root,resolve_config(archive.root,config_file)).submit(m["recording_id"],{},start_worker=False)
     with JobManager(archive.root)._db() as db:
         captured=json.loads(db.execute("SELECT options FROM jobs WHERE job_id=?",(job["job_id"],)).fetchone()[0])
-    config_file.write_text(json.dumps({"model_dir":str(tmp_path/"models-new"),"roles":{"asr":{"profile":"whisper","weights":"weights-new"}}}),encoding="utf-8")
+    config_file.write_text(json.dumps({"model_dir":str(tmp_path/"models-new"),"roles":{"asr":{"profile":"gigaam","weights":"weights-new"},"diarization":{"wespeaker_enabled":False}}}),encoding="utf-8")
     config_file.unlink()
     monkeypatch.setenv("VT_CONFIG_FILE",str(config_file))
     observed=[]
@@ -147,7 +165,7 @@ def test_queued_file_configuration_is_frozen_after_source_file_changes(tmp_path,
         observed.append((stage,options["profile"],options.get("weights"),options["model_root"]))
         return base_runner(stage,source,workdir,options,**kwargs)
     prepare_recording(archive.root,m["recording_id"],captured,stage_runner=runner,media_ops=media)
-    assert observed[0]==("asr","qwen","weights-original.gguf",str(model_root))
+    assert observed[0]==("asr","gigaam","weights-original.gguf",str(model_root))
 
 
 def test_video_frames_checkpoint_survives_failure_after_compact_publish(tmp_path,monkeypatch):

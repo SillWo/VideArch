@@ -1,6 +1,6 @@
 """Keep model weights and model-related caches inside this project by default.
 
-Import this module before huggingface_hub, transformers, torch, or faster_whisper.
+Import this module before huggingface_hub, transformers, torch, or inference runtimes.
 The VT_MODEL_ROOT setting allows an explicit alternate root; incidental user
 HF_HOME settings are intentionally overridden to prevent large downloads on C:.
 """

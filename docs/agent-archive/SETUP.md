@@ -47,13 +47,19 @@ job status before resuming after interruption. Never include secrets,
 configuration contents, or transcript text in diagnostics.
 
 Model planning reports each profile's name, purpose, canonical selector and chosen
-ASR profile. Explicit preparation adds `setup_action`, `assets_downloaded` and
+ASR profile. GigaAM is the only ASR profile. Nemotron and WeSpeaker are enabled
+for diarization by default; `roles.diarization.wespeaker_enabled=false` is the
+explicit opt-out. WeSpeaker uses `wespeaker_model` and
+`wespeaker_runtime_python` from the diarization role. Explicit preparation adds `setup_action`, `assets_downloaded` and
 download evidence plus `setup_summary`. Cached roles report reuse, runtime-only
 preparation is not described as a model download, and unavailable transfer evidence
 remains unknown. The setup skill explains the planned models before downloading
-and presents the actual result afterward. Optional ASR profiles are prepared only
-when selected; automatic Whisper preparation remains unsupported. A saved ASR
-choice is respected unless the request explicitly selects another profile.
+and presents the actual result afterward. Setup profiles are `gigaam`,
+`nemotron`, `wespeaker`, and `e5`. Kontur is prepared only when explicitly
+selected for punctuation. GigaAM's separate runtime needs Python 3.11 or 3.12,
+in addition to the core Python. Model setup never downloads or switches to CPU
+automatically. A saved role configuration is respected unless the request
+explicitly selects another one.
 
 This workflow replaces the Codex plugin's single global archive selection.
 It applies to every installation; user-specific paths are configuration, not code.

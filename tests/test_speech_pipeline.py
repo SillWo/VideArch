@@ -1,3 +1,4 @@
+import json
 from video_transcribe.archive import RecordingArchive
 from video_transcribe.speech_pipeline import run_speech
 
@@ -6,6 +7,7 @@ def test_speech_pipeline_uses_legacy_diarization_segments_and_preliminary(tmp_pa
     source = tmp_path / "source.wav"
     source.write_bytes(b"audio")
     archive = RecordingArchive(tmp_path / "archive")
+    (archive.root / "settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     item = archive.import_file(source)
     audio = tmp_path / "normalized.wav"
     audio.write_bytes(b"audio")
@@ -41,6 +43,7 @@ def test_preliminary_only_runs_asr(tmp_path):
     source = tmp_path / "source.wav"
     source.write_bytes(b"audio")
     archive = RecordingArchive(tmp_path / "archive")
+    (archive.root / "settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     item = archive.import_file(source)
     audio = tmp_path / "normalized.wav"
     audio.write_bytes(b"audio")
@@ -71,6 +74,7 @@ def test_audio_none_reuses_completed_speech_checkpoints(tmp_path):
     source = tmp_path / "source.wav"
     source.write_bytes(b"audio")
     archive = RecordingArchive(tmp_path / "archive")
+    (archive.root / "settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     item = archive.import_file(source)
     audio = tmp_path / "audio.wav"
     audio.write_bytes(b"audio")
@@ -111,6 +115,7 @@ def test_gpu_diarization_failure_requests_cpu_consent(tmp_path):
     source = tmp_path / "source.wav"
     source.write_bytes(b"audio")
     archive = RecordingArchive(tmp_path / "archive")
+    (archive.root / "settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     item = archive.import_file(source)
     audio = tmp_path / "audio.wav"
     audio.write_bytes(b"audio")
@@ -142,6 +147,7 @@ def test_punctuation_rejects_changed_segment_order(tmp_path):
     source = tmp_path / "source.wav"
     source.write_bytes(b"audio")
     archive = RecordingArchive(tmp_path / "archive")
+    (archive.root / "settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     item = archive.import_file(source)
     audio = tmp_path / "audio.wav"
     audio.write_bytes(b"audio")
@@ -170,6 +176,7 @@ def test_policy_change_reuses_model_outputs(tmp_path, monkeypatch):
     source = tmp_path / "source.wav"
     source.write_bytes(b"audio")
     archive = RecordingArchive(tmp_path / "archive")
+    (archive.root / "settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     item = archive.import_file(source)
     audio = tmp_path / "audio.wav"
     audio.write_bytes(b"audio")
@@ -213,6 +220,7 @@ def test_invalid_intervals_retry_reuses_asr_and_preserves_input_identity(tmp_pat
     source = tmp_path / "a.wav"
     source.write_bytes(b"fixture")
     archive = RecordingArchive(tmp_path / "archive")
+    (archive.root / "settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     rid = archive.import_file(source)["recording_id"]
     calls = []
 
@@ -241,6 +249,9 @@ def test_invalid_intervals_retry_reuses_asr_and_preserves_input_identity(tmp_pat
         return input_data
 
     def run(audio, **opts):
+        roles = dict(opts.get("roles") or {})
+        roles["punctuation"] = {**roles.get("punctuation", {}), "profile": "kontur_punctuation"}
+        opts["roles"] = roles
         return run_speech(
             archive, rid, audio, opts, source_sha="s", stage_runner=runner
         )
@@ -261,13 +272,13 @@ def test_invalid_intervals_retry_reuses_asr_and_preserves_input_identity(tmp_pat
         first["execution"]["speaker_attribution"]["fingerprint"]
         != second["execution"]["speaker_attribution"]["fingerprint"]
     )
-    run(source, roles={"diarization": {"profile": "other_model"}})
+    run(source, roles={"diarization": {"profile": "other_model", "wespeaker_enabled": False}})
     assert calls[4:] == ["diarization"]
     run(
         source,
         roles={
-            "diarization": {"profile": "other_model"},
-            "asr": {"profile": "another_asr"},
+            "diarization": {"profile": "other_model", "wespeaker_enabled": False},
+            "asr": {"profile": "gigaam"},
         },
     )
-    assert calls[5:] == ["asr"]
+    assert calls[5:] == []

@@ -22,15 +22,15 @@ class StageUnavailable(RuntimeError):
 # Values deliberately contain only declarative paths and IDs. No model/runtime
 # modules are imported while listing or selecting a profile.
 PROFILES = {
-    "qwen": {"stage": "asr", "model_id": "qwen3-asr-1.7b", "adapter": "qwen",
-             "weights": "Qwen3-ASR-1.7B-F16.gguf", "runtime_python": "native", "executable": None, "backend": "vulkan"},
-    "parakeet": {"stage": "asr", "model_id": "parakeet-tdt-0.6b-v3", "adapter": "parakeet",
-                 "weights": "parakeet-tdt-0.6b-v3", "runtime_python": "parakeet", "executable": None, "backend": "directml"},
-    "whisper": {"stage": "asr", "model_id": "small", "adapter": "whisper", "weights": "small", "runtime_python": "legacy", "executable": None, "backend": "cuda"},
+    "gigaam": {"stage": "asr", "model_id": "gigaam-v4-ctc", "adapter": "gigaam",
+               "weights": "gigaam-v4-ctc", "runtime_python": "gigaam", "executable": None,
+               "backend": "directml" if os.name == "nt" else "cuda"},
     "nemotron": {"stage": "diarization", "model_id": "nvidia/Nemotron-3-Diarization", "adapter": "nemotron",
                  "weights": "Nemotron-3-Diarization.q8_0.gguf", "runtime_python": "legacy", "executable": "diarization", "backend": "vulkan"},
     "kontur_punctuation": {"stage": "punctuation", "model_id": "kontur-ai/sbert_punc_case_ru", "adapter": "kontur_punctuation",
                             "weights": "kontur-ai/sbert_punc_case_ru", "runtime_python": "punctuation", "executable": None, "backend": "cuda"},
+    "gigaam_e2e": {"stage": "punctuation", "model_id": "gigaam-v4-ctc", "adapter": "gigaam_e2e",
+                   "weights": "gigaam-v4-ctc", "runtime_python": "current", "executable": None, "backend": "builtin"},
 }
 
 
@@ -47,7 +47,7 @@ def _configuration(options):
 def _profile(stage, options):
     config = _configuration(options)
     profiles = {**PROFILES, **config.get("profiles", {})}
-    selected = (options or {}).get("profile") or {"asr": "parakeet", "diarization": "nemotron", "punctuation": "kontur_punctuation"}[stage]
+    selected = (options or {}).get("profile") or {"asr": "gigaam", "diarization": "nemotron", "punctuation": "kontur_punctuation"}[stage]
     if selected not in profiles:
         raise StageUnavailable(stage, "model_unavailable", f"Unknown model profile: {selected}", cpu_approval_required=False)
     profile = {**profiles[selected]}
@@ -70,6 +70,10 @@ def list_profiles(config=None):
 
 def _runtime(profile, options, role=None):
     options = options or {}
+    if role == "wespeaker" and profile.get("stage") == "diarization":
+        runtime_root = Path(options.get("runtime_root") or os.environ.get("VT_RUNTIME_ROOT", ".cache/runtimes")).expanduser().resolve()
+        candidate = runtime_root / "wespeaker" / ("directml" if os.name == "nt" else "cuda") / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        return str(candidate)
     configured = options.get("runtime_pythons") or options.get("runtime_python")
     profile_runtime = profile.get("runtime_python")
     value = None
@@ -85,38 +89,29 @@ def _runtime(profile, options, role=None):
             break
     if value is None and profile.get("stage") == "punctuation":
         value = "punctuation"
-    if role == "aligner" and value is None:
-        value = "aligner"
-    if role in {"language-id", "devices"} and value is None:
-        value = "native"
     if value in (None, "current"):
         return sys.executable
     if value == "legacy":
         return sys.executable
-    from services.asr_resources import runtime_python
-    if value in {"native", "parakeet", "aligner", "punctuation"}:
+    if value == "punctuation":
+        runtime_root = Path(options.get("runtime_root") or os.environ.get("VT_RUNTIME_ROOT", ".cache/runtimes")).expanduser().resolve()
+        backend = (options.get("runtime_backends") or {}).get(role) or options.get("backend") or profile.get("backend") or ("directml" if os.name == "nt" else "cuda")
+        candidate = runtime_root / "punctuation" / backend / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        return str(candidate if candidate.is_file() else sys.executable)
+    if value == "gigaam":
         backend = (options.get("runtime_backends") or {}).get(role) or options.get("backend") or options.get("device")
-        if backend in (None, "gpu"):
-            backend = profile.get("backend") or "cpu"
-        if backend == "gpu":
-            backend = profile.get("backend") or "cpu"
-        if (profile.get("stage") == "asr" and profile.get("model_id") == "parakeet-tdt-0.6b-v3"
-                and backend == "directml" and sys.platform.startswith("linux")):
-            backend = "migraphx"
-        if role == "aligner":
-            backend = "cuda" if backend == "cuda" else "cpu"
-            value = "aligner"
-        elif role in {"language-id", "devices"}:
-            value = "native"
-            backend = "vulkan" if backend in {"directml", "migraphx", "vulkan"} else "cpu"
-        if value == "punctuation":
-            from services.model_paths import MODEL_STORAGE_ROOT
-            runtime_root = Path(os.environ.get("VT_RUNTIME_ROOT", str(MODEL_STORAGE_ROOT.parent))).resolve()
-            candidate = runtime_root / "asr-evaluation" / "punctuation-venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-            return str(candidate if candidate.is_file() else sys.executable)
-        kind = "aligner" if value == "aligner" and backend == "cuda" else value
-        resolved = runtime_python(kind, backend if kind != "aligner" else "cuda")
-        return str(resolved)
+        if backend in (None, "gpu", "cpu"):
+            backend = profile.get("backend") or ("directml" if os.name == "nt" else "cuda")
+        if backend not in {"directml", "cuda"}:
+            raise StageUnavailable(profile.get("stage", "asr"), "configuration_invalid",
+                                   f"Unsupported GigaAM runtime backend {backend!r}.", cpu_approval_required=False)
+        runtime_root = options.get("runtime_root") or os.environ.get("VT_RUNTIME_ROOT")
+        if not runtime_root:
+            runtime_root = (Path(options["cache_dir"]) / "runtimes") if options.get("cache_dir") else Path(".cache") / "runtimes"
+        runtime_root = Path(runtime_root).expanduser().resolve()
+        folder = f"gigaam-{backend}"
+        candidate = runtime_root / "asr" / folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        return str(candidate)
     return str(value)
 
 
@@ -171,21 +166,19 @@ def run_stage(stage, source, workdir, options, *, input_data=None, progress=None
         if options.get(option):
             os.environ[variable] = str(Path(options[option]).expanduser().resolve())
     profile, _config = _profile(stage, options or {})
-    if (stage == "asr" and profile.get("model_id") == "parakeet-tdt-0.6b-v3"
-            and sys.platform.startswith("linux")):
-        backend = options.get("backend") or profile.get("backend")
-        if backend == "directml":
-            profile["backend"] = "migraphx"
-            options["backend"] = "migraphx"
     if stage == "asr":
-        roles = ("transcribe", "aligner", "language-id", "devices")
+        if profile.get("adapter") != "gigaam":
+            raise StageUnavailable(stage, "configuration_invalid", "Only GigaAM is supported for ASR.", cpu_approval_required=False)
+        roles = ("transcribe",)
         resolved_roles = {role: _runtime(profile, options, role) for role in roles}
         python = resolved_roles["transcribe"]
         options["_resolved_runtime_pythons"] = resolved_roles
     else:
-        python = _runtime(profile, options)
+        role = "wespeaker" if stage == "diarization" and options.get("output_kind") == "voice_vectors" else None
+        python = options.get("wespeaker_runtime_python") if role else None
+        python = os.path.abspath(os.path.expanduser(str(python))) if python else _runtime(profile, options, role)
     options["_resolved_runtime_python"] = str(python)
-    if Path(python).resolve() != Path(sys.executable).resolve():
+    if os.path.abspath(python) != os.path.abspath(sys.executable):
         from .worker import invoke_worker
         if callable(progress): progress({"stage": stage, "state": "started"})
         result = invoke_worker(python, stage, source, workdir, options or {}, input_data=input_data,

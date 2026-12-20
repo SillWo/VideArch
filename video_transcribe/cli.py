@@ -45,7 +45,7 @@ def _parser():
     p.add_argument("--title")
     p.add_argument(
         "--profile",
-        choices=("parakeet", "qwen", "whisper", "nemotron", "kontur_punctuation"),
+        choices=("gigaam", "nemotron", "kontur_punctuation"),
     )
     p.add_argument("--options-json", help="JSON object of preparation options")
     p.add_argument(
@@ -343,7 +343,7 @@ def dispatch(args):
         options=json.loads(args.options_json) if args.options_json else {}
         if not isinstance(options,dict): raise ValueError("--options-json must contain a JSON object")
         if args.profile:
-            role= "asr" if args.profile in {"parakeet","qwen","whisper"} else "diarization" if args.profile=="nemotron" else "punctuation"
+            role= "asr" if args.profile in {"gigaam"} else "diarization" if args.profile=="nemotron" else "punctuation"
             options.setdefault("roles",{}).setdefault(role,{})["profile"]=args.profile
         if args.reprocess: options["reprocess"]=True
         manifest=archive.get(rid)

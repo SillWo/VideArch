@@ -19,39 +19,30 @@ from typing import Any, Callable, Mapping
 from utils.runtime_entry import isolated_env
 
 
-DEFAULT_PROFILES = ("parakeet", "nemotron", "kontur_punctuation", "e5")
+DEFAULT_PROFILES = ("gigaam", "nemotron", "wespeaker", "e5")
 # Short, declarative descriptions for setup UIs. These describe the model's
 # job, not a quality or speed ranking.
 MODEL_INFO = {
-    "parakeet": {"profile": "parakeet", "name": "Parakeet TDT 0.6B v3", "model_id": "parakeet-tdt-0.6b-v3",
-                 "purpose": "Automatic speech recognition (ASR).",
-                 "selection_help": "Default ASR profile; choose Qwen3 ASR as an alternative.",
-                 "role": "asr", "default": True, "optional": False,
-                 "auxiliary_models": ["VoxLingua107 language identification"]},
-    "qwen": {"profile": "qwen", "name": "Qwen3 ASR 1.7B", "model_id": "qwen3-asr-1.7b",
-             "purpose": "Automatic speech recognition (ASR).",
-             "selection_help": "Alternative ASR profile; choose Parakeet for the default profile.",
-             "role": "asr", "default": False, "optional": True,
-             "auxiliary_models": ["Qwen3 forced aligner when diarization or word timestamps are enabled"]},
-    "whisper": {"profile": "whisper", "name": "Whisper Small", "model_id": "whisper-small",
-                "purpose": "Automatic speech recognition (ASR).",
-                "selection_help": "Alternative registry entry; automatic setup is not supported.",
-                "role": "asr", "default": False, "optional": True, "setup_supported": False},
+    "gigaam": {"profile": "gigaam", "name": "GigaAM v4 E2E CTC", "model_id": "gigaam-v4-ctc",
+               "purpose": "Automatic speech recognition (ASR).", "selection_help": "Default ASR profile.",
+               "role": "asr", "default": True, "optional": False},
     "nemotron": {"profile": "nemotron", "name": "Nemotron 3 Diarization", "model_id": "nvidia/Nemotron-3-Diarization",
                  "purpose": "Detects speaker turns in audio; it does not identify speakers by real name.",
                  "selection_help": "Used for speaker-turn diarization.", "role": "diarization",
                  "default": True, "optional": False},
+    "wespeaker": {"profile": "wespeaker", "name": "WeSpeaker ResNet34-LM", "model_id": "wespeaker_resnet34_lm_packed.onnx",
+                  "purpose": "Creates speaker voice vectors for diarization.", "selection_help": "Enabled by default with Nemotron.",
+                  "role": "wespeaker", "default": True, "optional": False},
     "kontur_punctuation": {"profile": "kontur_punctuation", "name": "Kontur SBERT punctuation and case", "model_id": "kontur-ai/sbert_punc_case_ru",
                             "purpose": "Adds punctuation and restores letter case to recognized text; it is not an ASR model.",
                             "selection_help": "Used for punctuation and case restoration.", "role": "punctuation",
-                            "default": True, "optional": False},
+                            "default": False, "optional": True},
     "e5": {"profile": "e5", "name": "Multilingual E5 Small", "model_id": "intfloat/multilingual-e5-small",
            "purpose": "Creates text embeddings for semantic search.",
            "selection_help": "Used for semantic search; runs on CPU.", "role": "semantic_search",
            "default": True, "optional": False},
 }
-ASR_PROFILES = ("parakeet", "qwen", "whisper")
-MIGRAPHX_DOCS = "https://onnxruntime.ai/docs/execution-providers/MIGraphX-ExecutionProvider.html"
+ASR_PROFILES = ("gigaam",)
 KONTUR_REPO = "kontur-ai/sbert_punc_case_ru"
 KONTUR_REVISION = "f778dc6c63bb0ec235a220488862509810e54583"
 KONTUR_FILES = (
@@ -64,18 +55,6 @@ KONTUR_FILES = (
 )
 NEMOTRON_MODEL = ("Nemotron-3-Diarization.q8_0.gguf", 107012128,
                  "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1")
-PARAKEET_FILES = (
-    ("config.json", 97, "666903c76b9798caf2c210afd4f6cd60b08a8dbf9800ec8d7a3bc0d2148ac466"),
-    ("encoder-model.onnx", 41770866, "98a74b21b4cc0017c1e7030319a4a96f4a9506e50f0708f3a516d02a77c96bb1"),
-    ("encoder-model.onnx.data", 2435420160, "9a22d372c51455c34f13405da2520baefb7125bd16981397561423ed32d24f36"),
-    ("decoder_joint-model.onnx", 72520893, "e978ddf6688527182c10fde2eb4b83068421648985ef23f7a86be732be8706c1"),
-    ("nemo128.onnx", 139764, "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"),
-    ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
-)
-LANGID_FILE = ("lang-id-voxlingua107-ecapa-F32.gguf", 84993184,
-               "d0420e485112ca05e31aa06e1615556102083a9725e89b55a1f0963c0c0ead66")
-QWEN_FILE = ("Qwen3-ASR-1.7B-F16.gguf", 4091390944,
-             "edb09c29b8f73822c639168d5ef72aa2dccdf8b4e48fc4b8518885352ff62c71")
 _EXPORT_PACKAGES = ("torch>=2.15,<3", "onnx>=1.20,<2", "transformers>=5.22,<6",
                     "safetensors>=0.8,<1", "onnxruntime>=1.24,<2")
 
@@ -107,21 +86,13 @@ def _python_path(environment: Path) -> Path:
     return environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def _runtime_env(runtime_root: Path, kind: str, backend: str) -> Path:
-    suffix = f"-{backend}" if kind in {"native", "parakeet"} or (kind == "aligner" and backend == "cuda") else ""
-    return runtime_root / "asr" / f"{kind}{suffix}"
+def _absolute_python(value) -> Path:
+    """Normalize a runtime interpreter path without following venv symlinks."""
+    return Path(value).expanduser().absolute()
 
 
-def _model_python(value, model_dir: Path, runtime_root: Path, backend: str, *, role: str) -> Path:
-    if isinstance(value, Mapping):
-        value = value.get(role) or value.get("asr") or value.get("default")
-    if value and value not in {"native", "parakeet", "legacy", "current", "punctuation"}:
-        return Path(value).expanduser().resolve()
-    if role == "transcribe":
-        kind = "native" if value == "native" else "parakeet"
-        actual_backend = "vulkan" if kind == "native" and backend in {"directml", "migraphx"} else backend
-        return _python_path(_runtime_env(runtime_root, kind, actual_backend))
-    return _python_path(_runtime_env(runtime_root, "native", "vulkan"))
+def _punctuation_python(runtime_root: Path, backend: str) -> Path:
+    return _python_path(runtime_root / "punctuation" / backend)
 
 
 def _profiles(profiles) -> list[str]:
@@ -139,8 +110,13 @@ def _selected_profiles(config: Any, profiles) -> list[str]:
     selected = _profiles(profiles)
     if profiles is None:
         configured = _role_options(config, "asr").get("profile")
-        if configured in ASR_PROFILES:
-            selected = [configured if profile == "parakeet" else profile for profile in selected]
+        if configured == "gigaam":
+            selected = [configured if profile == "gigaam" else profile for profile in selected]
+        punctuation = _role_options(config, "punctuation")
+        if any(punctuation.get(key) for key in ("profile", "punctuation_model_dir", "model_dir")) and "kontur_punctuation" not in selected:
+            selected.insert(-1, "kontur_punctuation")
+    if _role_options(config, "diarization").get("wespeaker_enabled") is False:
+        selected = [profile for profile in selected if profile != "wespeaker"]
     return selected
 
 
@@ -159,8 +135,25 @@ def _profile_backend(config: Any, role: str, profile: str, backend: str | None) 
     values = _config_values(config)
     role_config = (values.get("roles") or {}).get(role, {})
     configured = role_config.get("backend") if isinstance(role_config, Mapping) else None
-    fallback = "vulkan" if profile == "qwen" else _platform_backend(role, None)
+    fallback = ("directml" if platform.system() == "Windows" else "cuda") if profile == "gigaam" else _platform_backend(role, None)
     return backend or configured or fallback
+
+
+def _without_other_asr_overrides(config: Any, selected: list[str], profiles) -> Any:
+    """Drop stale ASR/global runtime settings when explicitly switching profiles."""
+    requested = next((profile for profile in selected if profile in ASR_PROFILES), None)
+    configured = _role_options(config, "asr").get("profile")
+    if not requested or not configured:
+        return config
+    if configured == requested:
+        return config
+    values = _config_values(config)
+    values.pop("runtime_pythons", None)
+    roles = dict(values.get("roles") or {})
+    roles.pop("asr", None)
+    values["roles"] = roles
+    model_dir, cache_dir, runtime_root = _paths(config)
+    return {"model_dir": model_dir, "cache_dir": cache_dir, "runtime_root": runtime_root, "values": values}
 
 
 def _check_runtime(python: Path, expected_provider: str | None = None) -> dict:
@@ -192,14 +185,6 @@ def _check_runtime(python: Path, expected_provider: str | None = None) -> dict:
 
 def _asset_exists(path: Path) -> bool:
     return path.is_file() and path.stat().st_size > 0
-
-
-def _asr_asset_paths(profile: str, model_dir: Path) -> list[Path]:
-    root = model_dir / "asr"
-    if profile == "parakeet":
-        return [root / "parakeet-tdt-0.6b-v3" / name for name in
-                ("config.json", "encoder-model.onnx", "encoder-model.onnx.data", "decoder_joint-model.onnx", "nemo128.onnx", "vocab.txt")] + [root / "lang-id-voxlingua107-ecapa-F32.gguf"]
-    return [root / "Qwen3-ASR-1.7B-F16.gguf"]
 
 
 def _kontur_snapshot(model_dir: Path) -> Path:
@@ -246,7 +231,7 @@ def _runtime_python_config(config: Any, role: str) -> str | None:
     if isinstance(runtime_pythons, Mapping) and runtime_pythons.get(role):
         return str(runtime_pythons[role])
     roles = values.get("roles") or {}
-    role_key = "asr" if role in {"transcribe", "language-id", "devices", "aligner"} else role
+    role_key = "asr" if role == "transcribe" else role
     role_options = roles.get(role_key, {}) if isinstance(roles, Mapping) else {}
     if isinstance(role_options, Mapping):
         for name in ("runtime_python", "runtime_pythons"):
@@ -263,8 +248,8 @@ def _configured_python(config: Any, phase: str, default: Path) -> Path:
     if not value:
         return default
     if value in {"current", "legacy"}:
-        return Path(sys.executable).resolve()
-    return Path(value).expanduser().resolve()
+        return _absolute_python(sys.executable)
+    return _absolute_python(value)
 
 
 def _role_options(config: Any, role: str) -> dict:
@@ -306,82 +291,47 @@ def _nemotron_doctor(executable: Path, backend: str) -> tuple[bool, str | None]:
     return ready, None if ready else f"Configured NeMo-Speech executable does not provide {backend} diarization."
 
 
+def _gigaam_dependencies(python: Path, backend: str) -> dict:
+    required = ["torch", "torchaudio", "transformers", "soundfile", "omegaconf", "sentencepiece"]
+    if backend == "directml":
+        required.append("torch_directml")
+    script = f"import importlib.util,json; print(json.dumps({{x: importlib.util.find_spec(x) is not None for x in {required!r}}}))"
+    try:
+        result = subprocess.run([str(python), "-c", script], env=isolated_env(), capture_output=True,
+                                text=True, timeout=20, check=False)
+        dependencies = json.loads(result.stdout) if result.returncode == 0 else {}
+        return dependencies if dependencies and all(dependencies.values()) else {}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+
+
 def _role_status(profile: str, config: Any, model_dir: Path, runtime_root: Path,
                  backend: str) -> dict:
-    if profile in {"parakeet", "qwen"}:
-        role_options = _role_options(config, "asr")
-        model_name = profile
-        runtime_kind = "parakeet" if profile == "parakeet" else "native"
-        runtime_backend = backend
-        expected = {"directml": "DmlExecutionProvider", "cuda": "CUDAExecutionProvider",
-                    "migraphx": "MIGraphXExecutionProvider"}.get(backend)
-        python = _configured_python(config, "transcribe", _python_path(_runtime_env(runtime_root, runtime_kind, runtime_backend)))
-        runtime = _check_runtime(python, expected) if expected else {"available": python.is_file(), "python": str(python), "providers": []}
-        phases = {
-            "transcribe": python,
-            "language-id": _configured_python(config, "language-id", _python_path(_runtime_env(runtime_root, "native", "vulkan"))),
-            "devices": _configured_python(config, "devices", _python_path(_runtime_env(runtime_root, "native", "vulkan"))),
-            "aligner": _configured_python(config, "aligner", _python_path(_runtime_env(runtime_root, "aligner", "cuda" if backend == "cuda" else "cpu"))),
-        }
-        phase_status = {name: {"available": path.is_file(), "python": str(path)} for name, path in phases.items()}
-        # A supplied compatible runtime path is authoritative, even when it is
-        # outside the canonical runtime directory selected by this installer.
-        missing_assets = []
-        custom_weights = _configured_override(role_options, "weights")
-        custom_language = _configured_override(role_options, "language_model")
-        if custom_weights and str(custom_weights) not in {"Qwen3-ASR-1.7B-F16.gguf", "parakeet-tdt-0.6b-v3"}:
-            custom_path = Path(custom_weights).expanduser().resolve()
-            exists = custom_path.is_dir() if profile == "parakeet" else custom_path.is_file()
-            if not exists: missing_assets.append(str(custom_path))
-            assets = [custom_path]
-            if profile == "parakeet" and not custom_language:
-                language_path = model_dir / "asr" / LANGID_FILE[0]
-                assets.append(language_path)
-                if not _pinned_file(language_path, LANGID_FILE): missing_assets.append(str(language_path))
-        elif profile == "parakeet":
-            assets = [model_dir / "asr" / "parakeet-tdt-0.6b-v3" / name for name, _size, _digest in PARAKEET_FILES]
-            assets.append(model_dir / "asr" / LANGID_FILE[0])
-            missing_assets = [str(path) for path, expected_file in
-                              [(assets[i], PARAKEET_FILES[i]) for i in range(len(PARAKEET_FILES))] +
-                              [(assets[-1], LANGID_FILE)] if not _pinned_file(path, expected_file)]
-        else:
-            custom_path = Path(custom_weights).expanduser().resolve() if custom_weights and custom_weights != QWEN_FILE[0] else None
-            assets = [custom_path or (model_dir / "asr" / QWEN_FILE[0])]
-            if custom_path:
-                if not custom_path.is_file(): missing_assets.append(str(custom_path))
-            elif not _pinned_file(assets[0], QWEN_FILE):
-                missing_assets.append(str(assets[0]))
-        for override_name in ("model_path", "model_dir", "language_model", "aligner_dir"):
-            override = _configured_override(role_options, override_name)
-            if not override:
-                continue
-            path = Path(override).expanduser().resolve()
-            valid = path.is_dir() if override_name in {"model_dir", "aligner_dir"} else path.is_file()
-            if not valid:
-                missing_assets.append(str(path))
-            assets.append(path)
-        if custom_language:
-            language_path = Path(custom_language).expanduser().resolve()
-            assets.append(language_path)
-            missing_assets = [missing for missing in missing_assets if not missing.endswith(LANGID_FILE[0])]
-            if not language_path.is_file(): missing_assets.append(str(language_path))
-        supported = backend in ({"directml", "cuda", "migraphx"} if profile == "parakeet" else {"vulkan", "cuda"})
-        require_phases = ("transcribe", "language-id") if profile == "parakeet" else ("transcribe",)
-        missing_phases = [name for name in require_phases if not phase_status[name]["available"]]
-        status = "ready" if supported and runtime["available"] and not missing_phases and not missing_assets else "setup_required" if supported else "unsupported"
+    if profile == "gigaam":
+        from . import gigaam_assets
+        options = _role_options(config, "asr")
+        configured = _configured_override(options, "weights")
+        snapshot = Path(configured).expanduser().resolve() if configured and configured != gigaam_assets.MODEL_ID else model_dir / "asr" / gigaam_assets.MODEL_ID
+        override_python = _runtime_python_config(config, "transcribe")
+        python = _absolute_python(override_python) if override_python else _python_path(runtime_root / "asr" / f"gigaam-{backend}")
+        ready_weights = gigaam_assets.verify_snapshot(snapshot)
+        runtime = {"available": python.is_file(), "python": str(python), "providers": []}
+        if python.is_file():
+            deps = _gigaam_dependencies(python, backend)
+            runtime["dependencies"] = deps
+            runtime["available"] = bool(deps)
+        missing = [] if ready_weights else [str(snapshot)]
         details = []
-        if missing_assets: details.append("Pinned model weights are missing.")
-        if not runtime["available"]:
-            details.append(runtime.get("reason") or f"Install a runtime that provides {expected or backend}.")
-        if missing_phases:
-            details.append("Configured runtime paths are missing for phases: " + ", ".join(missing_phases))
-        if profile == "parakeet" and backend == "migraphx" and not runtime["available"]:
-            details.append(f"Install an AMD MIGraphX ONNX Runtime for the target Linux/ROCm combination; see {MIGRAPHX_DOCS}. No wheel is selected automatically.")
-        return {"profile": profile, "backend": backend, "status": status, "runtime": runtime,
-                "phase_runtimes": phase_status,
-                "missing_assets": missing_assets, "details": details,
-                "paths": {"weights": [str(path) for path in assets], "runtime_python": str(python),
-                          "runtime_pythons": {name: str(path) for name, path in phases.items()}}}
+        if not ready_weights: details.append("Pinned GigaAM snapshot files are missing or failed SHA-256 verification.")
+        if not runtime["available"]: details.append("GigaAM runtime is missing or lacks required dependencies; run explicit prepare_setup.")
+        supported_pair = (backend == "directml" and platform.system() == "Windows") or (backend == "cuda" and platform.system() == "Linux")
+        if not supported_pair: details.append(f"GigaAM supports Windows DirectML or Linux CUDA, not {platform.system()} with {backend!r}.")
+        return {"profile": profile, "backend": backend, "status": "ready" if ready_weights and runtime["available"] and supported_pair else "setup_required",
+                "runtime": runtime, "missing_assets": missing, "details": details,
+                "paths": {"weights": str(snapshot), "runtime_python": str(python), "runtime_pythons": {"transcribe": str(python)}}}
+    if profile == "wespeaker":
+        from . import wespeaker_setup
+        return wespeaker_setup.status(model_dir, runtime_root, _role_options(config, "diarization"))
     if profile == "nemotron":
         role_options = _role_options(config, "diarization")
         name, _size, _digest = NEMOTRON_MODEL
@@ -409,7 +359,7 @@ def _role_status(profile: str, config: Any, model_dir: Path, runtime_root: Path,
         provider = {"directml": "DmlExecutionProvider", "cuda": "CUDAExecutionProvider",
                     "migraphx": "MIGraphXExecutionProvider"}.get(backend)
         supplied = _runtime_python_config(config, "punctuation")
-        python = Path(supplied).expanduser().resolve() if supplied else _python_path(_runtime_env(runtime_root, "parakeet", backend))
+        python = _absolute_python(supplied) if supplied else _punctuation_python(runtime_root, backend).absolute()
         runtime = _check_runtime(python, provider) if provider else {"available": False, "python": str(python), "providers": []}
         values = _config_values(config)
         role = (values.get("roles") or {}).get("punctuation", {})
@@ -425,8 +375,6 @@ def _role_status(profile: str, config: Any, model_dir: Path, runtime_root: Path,
         if not export_ready: details.append("Pinned Kontur weights and ONNX export are required.")
         if not runtime["available"]:
             details.append(runtime.get("reason") or f"Selected inference runtime must provide {provider} and tokenizers.")
-        if backend == "migraphx" and not runtime["available"]:
-            details.append(f"Provide a compatible external MIGraphX runtime; see {MIGRAPHX_DOCS}. No wheel is selected automatically.")
         return {"profile": "kontur_punctuation", "backend": backend, "status": status,
                 "runtime": runtime, "missing_assets": missing if not export_ready else [], "details": details,
                 "paths": {"model_dir": str(output), "weights_dir": str(snapshot), "runtime_python": str(python)}}
@@ -441,9 +389,6 @@ def _role_status(profile: str, config: Any, model_dir: Path, runtime_root: Path,
                 "missing_assets": [str(item["path"]) for item in files if not item["available"]],
                 "details": [] if available else ["Pinned E5 ONNX assets are required."],
                 "paths": {"model_dir": str(root / "onnx")}}
-    if profile == "whisper":
-        return {"profile": profile, "backend": backend, "status": "unsupported", "runtime": {},
-                "missing_assets": [], "details": ["Whisper is not auto-prepared. Supply a compatible whisper.cpp executable and model path, or a configured faster-whisper runtime and weights."], "paths": {}}
     return {"profile": profile, "backend": backend, "status": "unsupported", "runtime": {},
             "missing_assets": [], "details": [f"No setup workflow is defined for profile {profile!r}."], "paths": {}}
 
@@ -452,21 +397,35 @@ def plan_setup(config: Any, profiles=None, backend: str | None = None) -> dict:
     """Return a read-only setup plan and AppConfig-compatible roles patch."""
     model_dir, cache_dir, runtime_root = _paths(config)
     selected = _selected_profiles(config, profiles)
+    config = _without_other_asr_overrides(config, selected, profiles)
     role_specs = []
     patch_roles = {}
     for profile in selected:
-        if profile in {"parakeet", "qwen"}:
+        if profile == "wespeaker":
+            role = "wespeaker"
+            effective_backend = backend or ("directml" if platform.system() == "Windows" else "cuda")
+            status = _role_status(profile, config, model_dir, runtime_root, effective_backend)
+            opts = _role_options(config, "diarization")
+            if opts.get("wespeaker_enabled") is False:
+                status["status"] = "disabled"
+            diarization_patch = patch_roles.setdefault("diarization", dict(opts))
+            diarization_patch.update({"wespeaker_model": status["paths"]["weights"],
+                                      "wespeaker_runtime_python": status["paths"]["runtime_python"]})
+        elif profile == "gigaam":
             role = "asr"
             effective_backend = backend or _profile_backend(config, role, profile, None)
             status = _role_status(profile, config, model_dir, runtime_root, effective_backend)
             patch_roles[role] = {**_role_options(config, role), "profile": profile, "backend": effective_backend,
                                  "runtime_pythons": status.get("paths", {}).get("runtime_pythons", {})}
+            if status.get("paths", {}).get("weights"):
+                patch_roles[role]["weights"] = status["paths"]["weights"]
         elif profile == "nemotron":
             role = "diarization"
             effective_backend = backend if backend in {"cuda", "vulkan"} else _profile_backend(config, role, profile, None)
             status = _role_status(profile, config, model_dir, runtime_root, effective_backend)
-            patch_roles[role] = {**_role_options(config, role), "profile": "nemotron", "backend": effective_backend,
-                                 "weights": status["paths"]["weights"], "executable": status["paths"]["executable"]}
+            diarization_patch = patch_roles.setdefault(role, _role_options(config, role))
+            diarization_patch.update({"profile": "nemotron", "backend": effective_backend,
+                                      "weights": status["paths"]["weights"], "executable": status["paths"]["executable"]})
         elif profile in {"kontur_punctuation", "kontur-punctuation"}:
             role = "punctuation"
             effective_backend = backend or _profile_backend(config, role, profile, None)
@@ -492,9 +451,9 @@ def plan_setup(config: Any, profiles=None, backend: str | None = None) -> dict:
     # profiles are planned; role patch assignment follows the same order.
     patched_asr = patch_roles.get("asr", {}).get("profile")
     asr_selected = patched_asr or next((row["profile"] for row in role_specs if row["role"] == "asr"),
-                                       configured_asr if configured_asr in ASR_PROFILES else "parakeet")
+                                       configured_asr if configured_asr in ASR_PROFILES else "gigaam")
     if asr_selected not in ASR_PROFILES:
-        asr_selected = "parakeet"
+        asr_selected = "gigaam"
     selected_reason = ("Configured ASR profile override." if profiles is None and configured_asr == asr_selected else
                        "ASR profile selected for this setup plan." if any(row["role"] == "asr" for row in role_specs)
                        else "Default ASR profile.")
@@ -503,7 +462,7 @@ def plan_setup(config: Any, profiles=None, backend: str | None = None) -> dict:
     return {"status": "ready" if all(row["status"] == "ready" for row in role_specs) else "setup_required",
             "profiles": selected, "roles": role_specs, "config_patch": config_patch,
             "model_catalog": [dict(MODEL_INFO[profile]) for profile in
-                              ("parakeet", "qwen", "whisper", "nemotron", "kontur_punctuation", "e5")],
+                              ("gigaam", "nemotron", "wespeaker", "kontur_punctuation", "e5")],
             "selected_asr": {**MODEL_INFO[asr_selected], "selection_reason": selected_reason},
             "state_paths": {"model_dir": str(model_dir), "cache_dir": str(cache_dir), "runtime_root": str(runtime_root)}}
 
@@ -513,29 +472,41 @@ def _emit(progress, role: str, phase: str, **details):
         progress({"role": role, "phase": phase, **details})
 
 
-def _prepare_asr(profile: str, backend: str, model_dir: Path, runtime_root: Path,
-                 runtime_override: str | None, progress=None) -> dict:
-    from services.asr_resources import (_ensure_files, _manifest_for, _ensure_runtime,
-                                         ensure_asr_resources, runtime_python)
-    model_id = "parakeet-tdt-0.6b-v3" if profile == "parakeet" else "qwen3-asr-1.7b"
-    if profile == "parakeet" and backend == "migraphx":
-        expected_python = Path(runtime_override).expanduser().resolve() if runtime_override else runtime_python("parakeet", backend)
-        runtime = _check_runtime(expected_python, "MIGraphXExecutionProvider")
-        total, groups = _manifest_for(model_id, True, backend)
-        completed = 0
-        for repo, revision, manifest, directory, source_model in groups:
-            completed = _ensure_files(repo, revision, manifest, directory, source_model, progress, completed, total)
-        _ensure_runtime("native", "vulkan", progress)
-        if runtime["available"] and runtime["tokenizers"]:
-            return {"status": "ready", "runtime_python": str(expected_python), "backend": backend}
-        return {"status": "setup_required", "runtime_python": str(expected_python), "backend": backend,
-                "details": [f"Provide an ONNX Runtime with MIGraphXExecutionProvider and tokenizers; see {MIGRAPHX_DOCS}."]}
-    if backend not in {"directml", "cuda", "vulkan"}:
-        return {"status": "unsupported", "details": [f"No pinned automatic ASR runtime exists for backend {backend!r}."]}
-    ensure_asr_resources(model_id, backend, diarization=True,
-                         on_progress=(lambda event: _emit(progress, profile, "assets", **event)) if progress else None)
-    return {"status": "ready", "backend": backend,
-            "runtime_python": str(runtime_python("parakeet" if profile == "parakeet" else "native", backend))}
+def _prepare_gigaam(backend: str, model_dir: Path, runtime_root: Path, runtime_override: str | None, progress=None) -> dict:
+    from . import gigaam_assets
+    supported_pair = (backend == "directml" and platform.system() == "Windows") or (backend == "cuda" and platform.system() == "Linux")
+    if not supported_pair:
+        return {"status": "unsupported", "details": ["GigaAM requires DirectML on Windows or CUDA on Linux; CPU fallback is disabled."]}
+    snapshot = model_dir / "asr" / gigaam_assets.MODEL_ID
+    gigaam_assets.download_snapshot(snapshot, progress)
+    default_python = _python_path(runtime_root / "asr" / f"gigaam-{backend}")
+    python = _absolute_python(runtime_override) if runtime_override else default_python.absolute()
+    custom_runtime = python != default_python.absolute()
+    if custom_runtime:
+        if not python.is_file():
+            return {"status": "setup_required", "details": [f"Configured GigaAM runtime Python is missing: {python}"]}
+        if not _gigaam_dependencies(python, backend):
+            return {"status": "setup_required", "details": ["Configured GigaAM runtime lacks required dependencies; it was not modified."]}
+        return {"status": "ready", "backend": backend, "weights": str(snapshot), "runtime_python": str(python)}
+    if not python.is_file():
+        env = python.parent.parent
+        env.parent.mkdir(parents=True, exist_ok=True)
+        versions = ("3.11", "3.12")
+        candidates = (["py", f"-{v}"] for v in versions) if os.name == "nt" else ([f"python{v}"] for v in versions)
+        candidates = list(candidates)
+        if f"{sys.version_info.major}.{sys.version_info.minor}" in versions:
+            candidates.append([sys.executable])
+        created = False
+        for candidate in candidates:
+            try:
+                result = subprocess.run([*candidate, "-m", "venv", str(env)], env=isolated_env(), capture_output=True, text=True, check=False)
+                if result.returncode == 0 and python.is_file(): created = True; break
+            except OSError: continue
+        if not created: return {"status": "setup_required", "details": ["Python 3.11 or 3.12 is required to create the isolated GigaAM runtime."]}
+    from .gigaam_assets import PACKAGES
+    result = subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", *PACKAGES[backend]], env=isolated_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    if result.returncode: return {"status": "setup_required", "details": [f"Could not install pinned GigaAM dependencies: {result.stderr[-1200:]}"]}
+    return {"status": "ready", "backend": backend, "weights": str(snapshot), "runtime_python": str(python)}
 
 
 def _prepare_nemotron(backend: str, progress=None) -> dict:
@@ -627,25 +598,32 @@ def _prepare_kontur(backend: str, model_dir: Path, cache_dir: Path, runtime_root
     if not provider:
         return {"status": "unsupported", "model_dir": str(output),
                 "details": [f"No supported Kontur inference provider for {backend!r}."]}
+    managed_python = _punctuation_python(runtime_root, backend).absolute()
     if runtime_override:
-        python = Path(runtime_override).expanduser().resolve()
+        python = _absolute_python(runtime_override)
     elif backend == "migraphx":
-        from services.asr_resources import runtime_python
-        python = runtime_python("parakeet", "migraphx")
+        python = _punctuation_python(runtime_root, backend)
     else:
-        from services.asr_resources import _ensure_runtime, runtime_python
-        _ensure_runtime("parakeet", backend, progress)
-        python = runtime_python("parakeet", backend)
+        python = managed_python
+    managed_runtime = backend != "migraphx" and python == managed_python
+    if managed_runtime:
+        if not python.is_file():
+            environment = python.parent.parent
+            environment.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([sys.executable, "-m", "venv", str(environment)], env=isolated_env(),
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True)
+        if backend == "directml":
+            packages = ["tokenizers>=0.23,<1", "onnxruntime-directml>=1.24,<2"]
+        else:
+            packages = ["tokenizers>=0.23,<1", "onnxruntime-gpu>=1.24,<2"]
+        installed = subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", *packages],
+                                   env=isolated_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        if installed.returncode:
+            return {"status": "setup_required", "model_dir": str(output), "runtime_python": str(python),
+                    "details": [f"Could not prepare punctuation runtime: {installed.stderr[-1000:]}"]}
     runtime = _check_runtime(python, provider)
-    if runtime["available"] and not runtime["tokenizers"] and backend in {"directml", "cuda"}:
-        result = subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "tokenizers>=0.23,<1"],
-                                env=isolated_env(),
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
-        if result.returncode == 0:
-            runtime = _check_runtime(python, provider)
     if not runtime["available"] or not runtime["tokenizers"]:
         details = [runtime.get("reason") or "Selected inference runtime must provide tokenizers."]
-        if backend == "migraphx": details.append(f"Provide a compatible external MIGraphX runtime; see {MIGRAPHX_DOCS}. No wheel is selected automatically.")
         return {"status": "setup_required", "model_dir": str(output), "runtime_python": str(python), "details": details}
     return {"status": "ready", "model_dir": str(output), "weights_dir": str(snapshot),
             "runtime_python": str(python), "backend": backend}
@@ -682,6 +660,9 @@ def prepare_setup(config: Any, profiles=None, backend: str | None = None,
     os.environ["PIP_CACHE_DIR"] = str(cache_dir / "pip")
     model_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    # A newly selected ASR profile must not inherit another profile's paths,
+    # backend or global runtime overrides.
+    config = _without_other_asr_overrides(config, _profiles(profiles), profiles)
     initial = plan_setup(config, profiles, backend)
     selected = initial["profiles"]
     values = _config_values(config)
@@ -734,19 +715,24 @@ def prepare_setup(config: Any, profiles=None, backend: str | None = None,
             _emit(role_progress, profile, "started", backend=effective_backend)
             if planned.get("status") == "ready":
                 result = {"status": "ready", "reused": True, "details": []}
-            elif profile in {"parakeet", "qwen"}:
-                override = _runtime_python_config(config, "transcribe")
-                role_settings = _role_options(config, role)
-                custom_weights = _configured_override(role_settings, "weights")
-                default_weight = "parakeet-tdt-0.6b-v3" if profile == "parakeet" else QWEN_FILE[0]
-                if custom_weights and custom_weights != default_weight:
-                    result = {"status": "setup_required", "details": planned.get("details") or
-                              ["Custom weights were not overwritten; resolve their missing configured runtime or path."]}
+                if profile == "gigaam":
+                    python = planned.get("paths", {}).get("runtime_python")
+                    if python:
+                        patch_roles["asr"].setdefault("runtime_pythons", {})["transcribe"] = python
+            elif profile == "gigaam":
+                opts = _role_options(config, "asr")
+                custom_weights = _configured_override(opts, "weights")
+                custom_runtime = _runtime_python_config(config, "transcribe")
+                default_snapshot = (model_dir / "asr" / "gigaam-v4-ctc").resolve()
+                default_python = _python_path(runtime_root / "asr" / f"gigaam-{effective_backend}").absolute()
+                is_default_weight = not custom_weights or custom_weights == "gigaam-v4-ctc" or Path(custom_weights).expanduser().resolve() == default_snapshot
+                is_managed_runtime = bool(custom_runtime and _absolute_python(custom_runtime) == default_python)
+                if (not is_default_weight) or (custom_runtime and not is_managed_runtime and not Path(custom_runtime).expanduser().is_file()):
+                    result = {"status": "setup_required", "details": ["Configured GigaAM weights or runtime are not ready; explicit overrides were preserved."]}
                 else:
                     helper_called = True
-                    result = _prepare_asr(profile, effective_backend, model_dir, runtime_root, override, role_progress)
-                    if result.get("runtime_python") and not override:
-                        patch_roles[role]["runtime_pythons"]["transcribe"] = result["runtime_python"]
+                    result = _prepare_gigaam(effective_backend, model_dir, runtime_root, custom_runtime, role_progress)
+                    if result.get("runtime_python") and not custom_runtime: patch_roles["asr"]["runtime_pythons"]["transcribe"] = result["runtime_python"]
             elif profile == "nemotron":
                 role_settings = _role_options(config, role)
                 custom = any(_configured_override(role_settings, key) and
@@ -760,6 +746,17 @@ def prepare_setup(config: Any, profiles=None, backend: str | None = None,
                     result = _prepare_nemotron(effective_backend, role_progress)
                     if result.get("executable"): patch_roles[role]["executable"] = result["executable"]
                     if result.get("weights"): patch_roles[role]["weights"] = result["weights"]
+            elif profile == "wespeaker":
+                from . import wespeaker_setup
+                opts = _role_options(config, "diarization")
+                if opts.get("wespeaker_enabled") is False:
+                    result = {"status": "disabled", "details": ["WeSpeaker is disabled by configuration."]}
+                else:
+                    helper_called = True
+                    result = wespeaker_setup.prepare(model_dir, runtime_root, opts, role_progress)
+                    if result.get("paths"):
+                        patch_roles["diarization"]["wespeaker_model"] = result["paths"]["weights"]
+                        patch_roles["diarization"]["wespeaker_runtime_python"] = result["paths"]["runtime_python"]
             elif profile in {"kontur_punctuation", "kontur-punctuation"}:
                 role_settings = (values.get("roles") or {}).get("punctuation", {})
                 runtime_override = _runtime_python_config(config, "punctuation")
@@ -776,15 +773,24 @@ def prepare_setup(config: Any, profiles=None, backend: str | None = None,
                 result = {"status": "unsupported", "details": planned.get("details", [])}
         except Exception as exc:
             result = {"status": "setup_required", "details": [f"{type(exc).__name__}: {exc}"]}
-        action = "reused" if planned.get("status") == "ready" else "prepared" if helper_called and result.get("status") == "ready" else "incomplete"
+        action = "disabled" if result.get("status") == "disabled" else "reused" if planned.get("status") == "ready" else "prepared" if helper_called and result.get("status") == "ready" else "incomplete"
         before_missing = list(planned.get("missing_assets", []))
         after_missing = list(before_missing)
         if helper_called:
             try:
                 after = _role_status(profile, config, model_dir, runtime_root, effective_backend or "")
                 after_missing = list(after.get("missing_assets", []))
+                if profile == "gigaam" and result.get("status") == "ready":
+                    result["status"] = after["status"]
+                    result["details"] = list(after.get("details", []))
+                    result["runtime"] = after.get("runtime", {})
+                    result["missing_assets"] = after_missing
+                    python = after.get("paths", {}).get("runtime_python")
+                    if python and not _runtime_python_config(config, "transcribe"):
+                        patch_roles["asr"].setdefault("runtime_pythons", {})["transcribe"] = python
             except Exception:
                 pass
+        action = "disabled" if result.get("status") == "disabled" else "reused" if planned.get("status") == "ready" else "prepared" if helper_called and result.get("status") == "ready" else "incomplete"
         for name in completed_transfers:
             if not any(Path(missing).name == name for missing in after_missing):
                 downloaded_files.add(name)
@@ -811,13 +817,13 @@ def prepare_setup(config: Any, profiles=None, backend: str | None = None,
         outputs.append(report)
         _emit(progress, profile, result.get("status", "setup_required"), **{k: v for k, v in result.items() if k != "status"})
     statuses = [row["status"] for row in outputs]
-    selected_asr = initial.get("selected_asr", dict(MODEL_INFO["parakeet"], selection_reason="Default ASR profile."))
+    selected_asr = initial.get("selected_asr", dict(MODEL_INFO["gigaam"], selection_reason="Default ASR profile."))
     setup_summary = {"selected_asr": selected_asr["name"],
                      "selection_reason": selected_asr["selection_reason"],
                      "roles": [{"role": row["role"], "model": row.get("model_info", {}).get("name", row["profile"]),
                                "setup_action": row["setup_action"], "status": row["status"]}
                               for row in outputs]}
-    return {"status": "ready" if statuses and all(status == "ready" for status in statuses) else "setup_required",
+    return {"status": "ready" if all(status in {"ready", "disabled"} for status in statuses) else "setup_required",
             "profiles": selected, "roles": outputs, "setup_summary": setup_summary,
             "selected_asr": selected_asr, "model_catalog": initial.get("model_catalog", []),
             "config_patch": {**initial["config_patch"], "roles": patch_roles},

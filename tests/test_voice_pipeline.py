@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 import pytest
 
 from video_transcribe.archive import RecordingArchive
@@ -83,6 +85,38 @@ def test_wespeaker_empty_path_is_invalid(tmp_path):
     assert caught.value.error["code"] == "configuration_invalid"
 
 
+def test_windowed_diarization_defaults_to_model_root_wespeaker(tmp_path):
+    from video_transcribe.models import StageUnavailable
+    source = tmp_path / "audio.wav"
+    source.write_bytes(b"audio")
+    archive = RecordingArchive(tmp_path / "archive")
+    recording_id = archive.import_file(source)["recording_id"]
+    observed = []
+    def runner(stage, _source, _workdir, options, **kwargs):
+        if stage == "asr": return {"segments": [{"id": "s", "start": 0, "end": 1, "text": "hi"}]}
+        observed.append(options)
+        raise StageUnavailable(stage, "test_stop", "stop", cpu_approval_required=False)
+    with pytest.raises(PipelineFailure):
+        run_speech(archive, recording_id, source, {}, source_sha="hash", stage_runner=runner)
+    assert observed[0]["output_kind"] == "intervals"
+    assert observed[0]["wespeaker_model"] == str(Path(observed[0]["model_root"]) / "wespeaker" / "wespeaker.onnx")
+
+
+def test_disabling_wespeaker_clears_inherited_model_path(tmp_path):
+    source = tmp_path / "audio.wav"
+    source.write_bytes(b"audio")
+    archive = RecordingArchive(tmp_path / "archive")
+    archive.root.joinpath("settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_model": "old.onnx"}}}), encoding="utf-8")
+    recording_id = archive.import_file(source)["recording_id"]
+    observed = []
+    def runner(stage, _source, _workdir, options, **kwargs):
+        if stage == "asr": return {"segments": [{"id": "s", "start": 0, "end": 1, "text": "hi"}]}
+        observed.append(options)
+        return {"segments": [{"id": "s", "start": 0, "end": 1, "text": "hi", "speaker": None}]}
+    run_speech(archive, recording_id, source, {"roles": {"diarization": {"wespeaker_enabled": False}}}, source_sha="hash", stage_runner=runner)
+    assert "wespeaker_model" not in observed[0]
+
+
 def test_windowed_to_legacy_invalidates_only_diarization_cache(tmp_path):
     source = tmp_path / "audio.wav"
     source.write_bytes(b"audio")
@@ -134,7 +168,7 @@ def test_windowed_to_legacy_invalidates_only_diarization_cache(tmp_path):
 
     call_count = len(calls)
     run_speech(
-        archive, recording_id, source, {}, source_sha="same", stage_runner=runner
+        archive, recording_id, source, {"roles": {"diarization": {"wespeaker_enabled": False}}}, source_sha="same", stage_runner=runner
     )
     new_calls = calls[call_count:]
     assert new_calls.count(("asr", None)) == 0

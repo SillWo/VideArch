@@ -32,117 +32,6 @@ class Adapter:
     def __init__(self, profile): self.profile = profile
 
 
-class AsrAdapter(Adapter):
-    def run_stage(self, stage, source, workdir, options, *, input_data=None, progress=None, cancelled=None):
-        _cancelled(cancelled)
-        model_id = self.profile["model_id"]
-        requested_device = (options or {}).get("device", "gpu")
-        device = requested_device
-        if device == "gpu":
-            device = (options or {}).get("backend") or self.profile.get("backend")
-            if device == "directml" and platform.system() == "Linux":
-                device = "migraphx"
-            if model_id == "small" and platform.system() == "Windows" and device == "cuda" and not (options or {}).get("backend"):
-                # The Vulkan whisper.cpp path supports the AMD/Intel Windows GPU
-                # route; select it when prepared, without an inference retry.
-                from services.runtime_devices import get_device_details
-                vulkan = next((row for row in get_device_details() if row.get("id") == "vulkan"), None)
-                if vulkan and vulkan.get("available"):
-                    device = "vulkan"
-        if device not in {"cpu", "cuda", "vulkan", "directml", "migraphx"}:
-            raise StageUnavailable(stage, "device_unavailable", f"Unsupported requested device {device!r}.")
-        if model_id in {"qwen3-asr-1.7b", "parakeet-tdt-0.6b-v3"}:
-            if self.profile.get("executable"):
-                raise StageUnavailable(stage, "configuration_invalid", "This ASR adapter does not accept a custom executable; configure runtime_python instead.", cpu_approval_required=False)
-            if device == "migraphx" and model_id != "parakeet-tdt-0.6b-v3":
-                raise StageUnavailable(stage, "device_unavailable", "Qwen GGUF uses the Vulkan native runtime; MIGraphX is available for Parakeet ONNX only.")
-            weight = self.profile.get("weights")
-            expected_weight = {"qwen3-asr-1.7b": "Qwen3-ASR-1.7B-F16.gguf",
-                               "parakeet-tdt-0.6b-v3": "parakeet-tdt-0.6b-v3"}[model_id]
-            weight_path = Path(weight).expanduser() if weight and weight != expected_weight else None
-            if weight_path is not None:
-                if model_id == "qwen3-asr-1.7b":
-                    model_path_override = str(weight_path.resolve())
-                    model_dir_override = None
-                else:
-                    model_path_override = None
-                    model_dir_override = str(weight_path.resolve())
-            else:
-                model_path_override = None
-                model_dir_override = None
-            from services.asr_engine import NewAsrModel
-            native_device = "directml" if device == "directml" else device
-            def on_progress(event):
-                _cancelled(cancelled)
-                if callable(progress): progress(event)
-            model = NewAsrModel(model_id, native_device, progress=on_progress if progress or cancelled else None,
-                                allow_cpu_fallback=(device == "cpu"),
-                                verify_gpu=(device != "cpu"),
-                                model_path_override=model_path_override,
-                                model_dir_override=model_dir_override,
-                                language_model_override=self.profile.get("language_model"),
-                                aligner_dir_override=self.profile.get("aligner_dir"),
-                                runtime_pythons_override=(options or {}).get("_resolved_runtime_pythons"),
-                                runtime_python_override=(options or {}).get("runtime_python_override") or
-                                                         (options or {}).get("_resolved_runtime_python"))
-            segments, stats = model.transcribe(str(source), language=(options or {}).get("language"),
-                                                word_timestamps=bool((options or {}).get("word_timestamps")))
-            rows = [{"start": item.start, "end": item.end, "text": item.text,
-                     "words": item.words} for item in segments]
-            return {"segments": _segments(rows), "language": stats.language,
-                    "duration_seconds": stats.duration,
-                    "execution": {"requested": {"device": requested_device, "backend": (options or {}).get("backend", self.profile.get("backend"))},
-                                  "effective": {"device": model.effective_device, "backend": model.effective_backend},
-                                  "model": model_id, "runtime": (options or {}).get("runtime_python_override") or
-                                  (options or {}).get("_resolved_runtime_python") or sys.executable,
-                                  "diagnostics": model.diagnostics}}
-        if model_id == "whisper-cpp" or device == "vulkan":
-            from services.whisper_cpp import WhisperCppModel
-            def on_whisper_progress(event):
-                _cancelled(cancelled)
-                if callable(progress): progress(event)
-            model_path = self.profile.get("model_path")
-            model_name = self.profile.get("weights") or "small"
-            if model_path is None and model_name not in {"tiny", "tiny.en", "base", "base.en", "small", "small.en",
-                                                          "medium", "medium.en", "large", "large-v1", "large-v2",
-                                                          "large-v3", "large-v3-turbo"}:
-                model_path, model_name = str(Path(model_name).expanduser().resolve()), "small"
-            model = WhisperCppModel(model_name, progress=progress,
-                                    model_path=model_path,
-                                    executable=self.profile.get("executable_path") or self.profile.get("executable"),
-                                    transcription_progress=on_whisper_progress if progress or cancelled else None)
-            native, stats = model.transcribe(str(source), language=(options or {}).get("language"),
-                                              word_timestamps=bool((options or {}).get("word_timestamps")))
-            rows = [{"start": x.start, "end": x.end, "text": x.text, "words": x.words} for x in native]
-            return {"segments": _segments(rows), "language": stats.language,
-                    "duration_seconds": None,
-                "execution": {"requested": {"device": requested_device, "backend": (options or {}).get("backend", self.profile.get("backend"))},
-                                  "effective": {"device": "vulkan", "backend": "whisper.cpp Vulkan"},
-                                  "model": self.profile.get("model_id"), "runtime": model.executable}}
-        if self.profile.get("executable"):
-            raise StageUnavailable(stage, "configuration_invalid", "faster-whisper does not use a custom executable; configure runtime_python instead.", cpu_approval_required=False)
-        if device not in {"cuda", "cpu"}:
-            raise StageUnavailable(stage, "device_unavailable", f"Whisper profile does not support {device}.")
-        # faster-whisper's documented constructor and transcribe API. Load only
-        # inside the selected adapter, in the profile's Python runtime.
-        from faster_whisper import WhisperModel
-        weights = self.profile.get("weights") or model_id
-        model = WhisperModel(weights, device=device, compute_type="float16" if device == "cuda" else "int8")
-        native, info = model.transcribe(str(source), language=(options or {}).get("language"),
-                                        beam_size=int((options or {}).get("beam_size", 5)),
-                                        word_timestamps=bool((options or {}).get("word_timestamps")))
-        rows = []
-        for item in native:
-            rows.append({"start": item.start, "end": item.end, "text": item.text.strip(),
-                         "words": ([{"text": w.word, "start": w.start, "end": w.end} for w in item.words]
-                                   if getattr(item, "words", None) else None)})
-        return {"segments": _segments(rows), "language": getattr(info, "language", None),
-                "duration_seconds": getattr(info, "duration", None),
-                "execution": {"requested": {"device": requested_device, "backend": (options or {}).get("backend", self.profile.get("backend"))},
-                "effective": {"device": device, "backend": f"faster-whisper {device.upper()}"},
-                              "model": self.profile.get("model_id"), "runtime": sys.executable}}
-
-
 class NemotronAdapter(Adapter):
     def run_stage(self, stage, source, workdir, options, *, input_data=None, progress=None, cancelled=None):
         _cancelled(cancelled)
@@ -332,9 +221,26 @@ class KonturPunctuationAdapter(Adapter):
 
 
 def create_adapter(adapter, profile):
-    table = {"qwen": AsrAdapter, "parakeet": AsrAdapter, "whisper": AsrAdapter,
-             "nemotron": NemotronAdapter, "kontur_punctuation": KonturPunctuationAdapter}
+    if adapter == "gigaam_e2e":
+        return GigaAME2EPunctuationAdapter(profile)
+    if adapter == "gigaam":
+        # Keep the optional runtime implementation out of module import until
+        # the selected profile is actually dispatched.
+        from .gigaam import GigaAMAdapter
+        return GigaAMAdapter(profile)
+    table = {"nemotron": NemotronAdapter, "kontur_punctuation": KonturPunctuationAdapter}
     try:
         return table[adapter](profile)
     except KeyError as exc:
         raise ValueError(f"Unknown adapter: {adapter}") from exc
+
+
+class GigaAME2EPunctuationAdapter(Adapter):
+    """Preserve GigaAM E2E punctuation without invoking a second model."""
+    def run_stage(self, stage, source, workdir, options, *, input_data=None, progress=None, cancelled=None):
+        _cancelled(cancelled)
+        return {"segments": _segments((input_data or {}).get("segments", [])),
+                "execution": {"requested": {"role": "gigaam_e2e"},
+                              "effective": {"role": "asr_embedded_punctuation"},
+                              "model": self.profile.get("model_id"),
+                              "runtime": sys.executable}}

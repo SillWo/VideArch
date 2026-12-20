@@ -1,5 +1,6 @@
 """Focused contract checks for composite PCM assembly."""
 
+import json
 import wave
 from pathlib import Path
 from video_transcribe.archive import RecordingArchive
@@ -32,6 +33,7 @@ def test_composite_e2e_runs_joint_speech_once_and_projects_word_spans(
     tmp_path, monkeypatch
 ):
     archive = RecordingArchive(tmp_path / "archive")
+    (archive.root / "settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     files = [tmp_path / f"p{i}.wav" for i in range(3)]
     for i, path in enumerate(files):
         path.write_bytes(f"source{i}".encode())
@@ -114,6 +116,7 @@ def test_composite_e2e_runs_joint_speech_once_and_projects_word_spans(
 
 def test_composite_resume_reuses_published_revision(tmp_path, monkeypatch):
     archive = RecordingArchive(tmp_path / "archive")
+    (archive.root / "settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     files = [tmp_path / f"r{i}.wav" for i in range(2)]
     for i, path in enumerate(files):
         path.write_bytes(f"resume{i}".encode())
@@ -175,6 +178,8 @@ def test_joint_gpu_failure_resume_replay_and_cancellation(tmp_path):
     from video_transcribe.cli import _read_transcript
 
     archive = RecordingArchive(tmp_path / "archive")
+
+    (archive.root / "settings.json").write_text(json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     paths = [tmp_path / "a.wav", tmp_path / "b.wav"]
     for i, path in enumerate(paths):
         with wave.open(str(path), "wb") as w:
@@ -190,7 +195,7 @@ def test_joint_gpu_failure_resume_replay_and_cancellation(tmp_path):
     def runner(stage, audio, workdir, options, *, input_data, **kwargs):
         calls.append((stage, options["device"]))
         if stage == "asr":
-            assert options["profile"] == "qwen"
+            assert options["profile"] == "gigaam"
             with wave.open(audio, "rb") as wav:
                 assert wav.getnframes() == 32000
             return {
@@ -231,7 +236,7 @@ def test_joint_gpu_failure_resume_replay_and_cancellation(tmp_path):
         "prepare_audio": lambda path, *a, **kw: {"path": str(path)},
         "compress_media": compress,
     }
-    options = {"roles": {"asr": {"profile": "qwen"}}}
+    options = {"roles": {"asr": {"profile": "gigaam"}}}
 
     def run(**kwargs):
         return prepare_recording(

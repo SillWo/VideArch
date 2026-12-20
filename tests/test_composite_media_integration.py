@@ -93,6 +93,8 @@ def test_composite_real_media_pipeline_and_evidence_provenance(tmp_path: Path, p
 
     archive = RecordingArchive(tmp_path / "archive")
     imported = archive.import_files(paths)
+    (archive.root / "settings.json").write_text(
+        json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     recording_id = imported["recording_id"]
     assert imported["schema_version"] == 2
     assert len(imported["parts"]) == part_count

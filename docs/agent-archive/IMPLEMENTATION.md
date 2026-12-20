@@ -98,7 +98,7 @@ owned subprocess/decode and raise an explicit cancellation exception.
 
 ## Model interface
 
-Preserve Qwen, Parakeet, Whisper, Nemotron and Kontur punctuation. A task interface
+Use GigaAM v4 E2E CTC as the only ASR profile for Russian and English. Its transcript includes punctuation and casing, so the separate Kontur model is used only when explicitly configured. Nemotron and WeSpeaker are enabled for diarization by default; `roles.diarization.wespeaker_enabled=false` is the explicit opt-out. E5 supplies semantic search. A task interface
 separates model ID, weights/configuration, runtime executable/Python, and compute
 backend/device. Compatible weights swap by config; other model architectures use
 small task adapters. No fake model implementations in production.
@@ -111,15 +111,24 @@ overlapping activity intervals and execution diagnostics. The compatibility API
 also supports diarized segments. The model-independent `speaker_attribution`
 stage runs deterministic CPU calculations over the two outputs. Punctuation
 changes displayed text while preserving turn IDs, order, times and original words.
+GigaAM's built-in punctuation runs without an additional model stage.
 Each inference identifies the model, requested/effective device and backend.
 
 GPU is the requested default for all three inference stages. On missing/failed GPU,
 raise a structured failure that requires the agent to obtain user consent before
 resuming that stage on CPU. Existing automatic CPU fallback must not execute in
-this strict path (including Qwen alignment and punctuation). Preparation and media
-operations may use CPU. AMD Windows + Ubuntu LTS are target qualification paths;
-Windows NVIDIA/Intel Arc are future extensions. Availability is not proof of actual
-GPU execution. Report experiments honestly; completion requires real inference.
+this strict path (including punctuation). Preparation and media
+operations may use CPU. GigaAM requests GPU by default, using DirectML on Windows
+and CUDA on Linux. Runtime preparation needs a separate available Python 3.11 or
+3.12. CPU inference requires explicit user consent and uses the prepared runtime
+without switching backend. Availability is not proof of actual GPU execution.
+Report experiments honestly; completion requires real inference. GigaAM code and
+weights come from `ai-sage/GigaAM-v4`, pinned to the CTC model and verified with
+SHA256. Download them only during an explicit model installation. Audio is
+processed in 30-second chunks, where recognition errors can occur at boundaries.
+AMD Windows and Ubuntu LTS remain target qualification paths. Windows NVIDIA
+and Intel Arc are future extensions. Linux CUDA for GigaAM has not yet been
+verified on real GPU hardware.
 
 ## Durable orchestration and clients
 
@@ -206,7 +215,10 @@ Reprocessing increments the transcript revision, invalidates the previous
 summary and transfers confirmed glossary changes only at unambiguous anchors.
 Read `correction_transfer.needs_review` for conflicting or unlocated decisions.
 Normalize audio onto the original media timeline before model stages. The default
-ASR profile is `parakeet`; role profiles are `nemotron` and `kontur_punctuation`.
+ASR profile is `gigaam`; `nemotron` and `wespeaker` are the default diarization
+profiles, with `roles.diarization.wespeaker_enabled=false` as explicit opt-out.
+Kontur remains an explicit punctuation selection. Model setup profiles are
+`gigaam`, `nemotron`, `wespeaker`, and `e5`. Existing explicit role selections remain effective.
 Request GPU by default and pass profile/runtime configuration to model adapters.
 CPU execution requires explicit persisted consent for that particular stage.
 GPU unavailability produces `awaiting_cpu_approval`; missing weights/runtime is an

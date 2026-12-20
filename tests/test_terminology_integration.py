@@ -22,6 +22,8 @@ def _glossary():
 def _pipeline_fixture(tmp_path, *, composite=False):
     root = tmp_path / "archive"
     archive = RecordingArchive(root)
+    (root / "settings.json").write_text(
+        json.dumps({"roles": {"diarization": {"wespeaker_enabled": False}}}), encoding="utf-8")
     sources = []
     for index in range(2 if composite else 1):
         source = tmp_path / f"source-{index}.wav"

@@ -223,18 +223,22 @@ class LlamaRuntime:
         """Terminate this process and its descendants; never target by name/port."""
         try:
             import psutil
-            root = psutil.Process(process.pid)
-            descendants = root.children(recursive=True)
+            try:
+                root = psutil.Process(process.pid)
+                descendants = root.children(recursive=True)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                root, descendants = None, []
             for child in reversed(descendants):
                 try:
                     child.terminate()
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     pass
-            try:
-                root.terminate()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-            _, alive = psutil.wait_procs([*descendants, root], timeout=2)
+            if root is not None:
+                try:
+                    root.terminate()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+            _, alive = psutil.wait_procs([*descendants, *([root] if root is not None else [])], timeout=2)
             for item in alive:
                 try:
                     item.kill()

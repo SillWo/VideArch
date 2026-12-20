@@ -408,7 +408,8 @@ class ArchiveSetup:
                 raise ValueError(f"Could not safely inspect model settings: {path}")
             configs.append(value)
         path_keys = {"model_dir", "model_path", "runtime_root", "runtime_python", "runtime_path", "runtime_pythons",
-                     "executable", "weights", "weights_path", "aligner_model_path"}
+                     "executable", "weights", "weights_path", "aligner_model_path",
+                     "wespeaker_model", "wespeaker_runtime_python"}
         found = set()
         def visit(value):
             if isinstance(value, dict):

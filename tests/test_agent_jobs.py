@@ -91,8 +91,8 @@ def test_running_cancel_is_observed_by_worker(tmp_path):
 
 def test_job_freezes_configuration_and_dedupes_effective_runtime(tmp_path):
     root=tmp_path/"archive"
-    config_a={"values":{"roles":{"asr":{"profile":"parakeet","model":"model-a"}},"model_dir":str(tmp_path/"models-a")}}
-    config_b={"values":{"roles":{"asr":{"profile":"parakeet","model":"model-b"}},"model_dir":str(tmp_path/"models-b")}}
+    config_a={"values":{"roles":{"asr":{"profile":"gigaam","model":"model-a"}},"model_dir":str(tmp_path/"models-a")}}
+    config_b={"values":{"roles":{"asr":{"profile":"gigaam","model":"model-b"}},"model_dir":str(tmp_path/"models-b")}}
     manager_a=JobManager(root,config_a)
     first=manager_a.submit("recording-config",{},start_worker=False)
     manager_b=JobManager(root,config_b)
@@ -203,7 +203,7 @@ def test_cancel_waiting_cpu_clears_active_manifest_markers_for_media_delete(tmp_
 def test_model_setup_job_persists_merged_config_without_recording_package(tmp_path,monkeypatch):
     root=tmp_path/"archive"; root.mkdir()
     settings=root/"settings.json"
-    settings.write_text(json.dumps({"unrelated":{"keep":True},"roles":{"asr":{"profile":"qwen","user_field":17},"custom":{"flag":True}}}),encoding="utf-8")
+    settings.write_text(json.dumps({"unrelated":{"keep":True},"roles":{"asr":{"profile":"gigaam","user_field":17},"custom":{"flag":True}}}),encoding="utf-8")
     config=__import__("video_transcribe.config",fromlist=["resolve_config"]).resolve_config(root)
     manager=JobManager(root,config)
     job=manager.submit("__models__",{"kind":"model_setup","profiles":["nemotron"]},start_worker=False)
@@ -220,7 +220,7 @@ def test_model_setup_job_persists_merged_config_without_recording_package(tmp_pa
     assert not (root/"meetings"/"__models__").exists()
     saved=json.loads(settings.read_text(encoding="utf-8"))
     assert saved["unrelated"]=={"keep":True}
-    assert saved["roles"]["asr"]=={"profile":"qwen","user_field":17}
+    assert saved["roles"]["asr"]=={"profile":"gigaam","user_field":17}
     assert saved["roles"]["custom"]=={"flag":True}
     assert saved["roles"]["diarization"]["weights"]=="pinned.gguf"
     next_config=__import__("video_transcribe.config",fromlist=["resolve_config"]).resolve_config(root)
@@ -228,6 +228,26 @@ def test_model_setup_job_persists_merged_config_without_recording_package(tmp_pa
     with JobManager(root)._db() as db:
         snapshot=json.loads(db.execute("SELECT options FROM jobs WHERE job_id=?",(next_job["job_id"],)).fetchone()[0])["_runtime_config"]
     assert snapshot["values"]["roles"]["diarization"]["executable"]=="nemo-speech"
+
+
+def test_gigaam_setup_patch_drops_obsolete_asr_runtime_configuration(tmp_path):
+    from video_transcribe.jobs import _persist_setup_patch
+    root = tmp_path / "archive"
+    settings = root / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({
+        "roles": {"asr": {"profile": "retired", "weights": "old.gguf"},
+                  "diarization": {"profile": "nemotron"}},
+        "runtime_pythons": {"transcribe": "old/python.exe", "auxiliary": "old/aux.exe"},
+        "keep": True,
+    }), encoding="utf-8")
+    _persist_setup_patch(root, {"config_file": str(settings)}, {
+        "roles": {"asr": {"profile": "gigaam", "weights": "gigaam-v4-ctc"}},
+    })
+    saved = json.loads(settings.read_text(encoding="utf-8"))
+    assert saved["roles"]["asr"] == {"profile": "gigaam", "weights": "gigaam-v4-ctc"}
+    assert "runtime_pythons" not in saved
+    assert saved["keep"] is True
 
 
 def test_cancelled_model_setup_does_not_persist_config_or_complete(tmp_path,monkeypatch):
@@ -249,8 +269,8 @@ def test_cancelled_model_setup_does_not_persist_config_or_complete(tmp_path,monk
 
 def test_detached_worker_uses_frozen_job_config_if_env_file_is_deleted(tmp_path,monkeypatch):
     root=tmp_path/"archive"; config_file=tmp_path/"trusted.json"
-    config_file.write_text(json.dumps({"roles":{"asr":{"profile":"parakeet"}}}),encoding="utf-8")
-    manager=JobManager(root,{"config_file":str(config_file),"values":{"roles":{"asr":{"profile":"parakeet"}}},
+    config_file.write_text(json.dumps({"roles":{"asr":{"profile":"gigaam"}}}),encoding="utf-8")
+    manager=JobManager(root,{"config_file":str(config_file),"values":{"roles":{"asr":{"profile":"gigaam"}}},
                             "test_worker_adapter":"test_agent_jobs:trusted_worker"})
     job=manager.submit("recording-frozen-config",{"sleep":.2},start_worker=False)
     config_file.unlink()
