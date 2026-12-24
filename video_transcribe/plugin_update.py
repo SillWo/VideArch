@@ -92,7 +92,7 @@ def _run(args: list[str], *, cwd: Path, timeout: int = 120) -> subprocess.Comple
     if base:
         env["VT_PLUGIN_BASE_PYTHON"] = base
     return subprocess.run(
-        args, cwd=str(cwd), env=env, capture_output=True, text=True,
+        args, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=timeout, shell=False,
     )
 

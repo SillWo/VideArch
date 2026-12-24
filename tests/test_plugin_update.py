@@ -201,6 +201,22 @@ def test_registration_checks_add_exit_codes(monkeypatch, tmp_path):
     assert len(calls) == 1
 
 
+def test_updater_subprocess_detaches_stdin_and_disables_shell(monkeypatch, tmp_path):
+    captured = {}
+    expected = type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    def run(args, **kwargs):
+        captured.update(kwargs)
+        return expected
+
+    monkeypatch.setattr(updater.subprocess, "run", run)
+    result = updater._run(["codex", "plugin", "list"], cwd=tmp_path)
+
+    assert result is expected
+    assert captured["stdin"] is updater.subprocess.DEVNULL
+    assert captured["shell"] is False
+
+
 def test_failed_plugin_add_after_detach_triggers_restore(monkeypatch, tmp_path):
     calls = []
 
