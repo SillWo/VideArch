@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import wave
+from contextlib import ExitStack
 from .config import resolve_config
 from pathlib import Path
 from .archive import _atomic, _read, _sha
@@ -395,16 +396,24 @@ def prepare_composite(
                 if stages.get("compression", {}).get("status") != "ready":
                     stage = "extract_frames"
                     frames = {"status": "not_applicable", "frames": []}
-                    if probe.get("kind") == "video":
-                        frames = ops.get("extract_frames", media.extract_frames)(
-                            source, folder, progress=report, cancelled=cancel
+                    with ExitStack() as stack:
+                        media_kwargs = {"progress": report, "cancelled": cancel}
+                        if probe.get("kind") == "video":
+                            default_extract = ops.get("extract_frames", media.extract_frames) is media.extract_frames
+                            default_compress = ops.get("compress_media", media.compress_media) is media.compress_media
+                            if default_extract and default_compress:
+                                from .frame_encode import FrameEncoder
+                                encoder = stack.enter_context(FrameEncoder(folder))
+                                media_kwargs["_encoder"] = encoder
+                            frames = ops.get("extract_frames", media.extract_frames)(
+                                source, folder, **media_kwargs
+                            )
+                            if not (folder / "frames.json").exists():
+                                _atomic(folder / "frames.json", frames)
+                        stage = "compress_media"
+                        compressed = ops.get("compress_media", media.compress_media)(
+                            source, folder, **media_kwargs
                         )
-                        if not (folder / "frames.json").exists():
-                            _atomic(folder / "frames.json", frames)
-                    stage = "compress_media"
-                    compressed = ops.get("compress_media", media.compress_media)(
-                        source, folder, progress=report, cancelled=cancel
-                    )
                     nested.publish_media(pid, compressed)
                     stages.update(
                         frames={"status": frames["status"]},

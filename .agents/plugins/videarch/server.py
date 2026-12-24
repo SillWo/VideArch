@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import json
 import os
+import platform
 import shutil
 import signal
 import subprocess
@@ -106,6 +107,23 @@ def _bundle_wheel() -> Path | None:
     if len(wheels) > 1:
         raise BootstrapError("The plugin bundle contains more than one project wheel.")
     return wheels[0] if wheels else None
+
+
+def _bundled_frame_selector() -> Path | None:
+    """Return only a native library matching this supported host and plugin bundle."""
+    if (sys.maxsize <= 2**32 or platform.machine().lower() not in {"amd64", "x86_64"}
+            or os.name not in {"nt", "posix"}):
+        return None
+    if os.name == "nt":
+        if sys.platform != "win32":
+            return None
+        name = "frame_selector-x86_64.dll"
+    elif sys.platform == "linux":
+        name = "frame_selector-x86_64.so"
+    else:
+        return None
+    path = PLUGIN_ROOT / "artifacts" / name
+    return path.resolve() if path.is_file() else None
 
 
 def _version_from_project(root: Path) -> str:
@@ -415,6 +433,12 @@ def _run_mcp(python: Path) -> int:
     # Contextual archive selection belongs to each MCP request. Treat the old
     # process-wide root as a migration candidate in --check, never as a default.
     environment.pop("VT_ARCHIVE_ROOT", None)
+    environment.pop("VIDEARCH_FRAME_SELECTOR_LIB", None)
+    environment["VT_PLUGIN_BASE_PYTHON"] = sys.executable
+    environment["VT_PLUGIN_LAUNCHED"] = "1"
+    frame_selector = _bundled_frame_selector()
+    if frame_selector is not None:
+        environment["VIDEARCH_FRAME_SELECTOR_LIB"] = str(frame_selector)
     # Apply the exact usable selection exposed by --check. This changes only the
     # child environment, never the saved system PATH.
     selected_tools = _media_tools()
@@ -435,8 +459,12 @@ def _run_mcp(python: Path) -> int:
         persisted_config = _effective_config_file()
         if persisted_config:
             environment["VT_CONFIG_FILE"] = persisted_config
-    process = subprocess.Popen([str(python), "-m", "video_transcribe.mcp", "--contextual"],
-                               cwd=PLUGIN_ROOT, env=environment)
+    stable_cwd = _data_root()
+    stable_cwd.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        os.chdir(stable_cwd)
+    process = subprocess.Popen([str(python), "-I", "-m", "video_transcribe.mcp", "--contextual"],
+                               cwd=stable_cwd, env=environment)
     previous_handlers = {}
 
     def forward(signum, _frame):
@@ -472,7 +500,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     bootstrap_mode = parser.add_mutually_exclusive_group()
     bootstrap_mode.add_argument("--check", action="store_true", help="Report bootstrap configuration without installing or starting MCP.")
-    bootstrap_mode.add_argument("--install", action="store_true", help="Install the isolated Python runtime without starting MCP.")
+    bootstrap_mode.add_argument("--install", action="store_true", help="Install the isolated Python runtime and update connection settings.")
+    bootstrap_mode.add_argument("--prepare-update", action="store_true", help="Prepare plugin wheel runtime without changing connection settings.")
     config_mode = parser.add_mutually_exclusive_group()
     config_mode.add_argument("--config", type=Path, help="Persist a validated model settings JSON file during --install.")
     config_mode.add_argument("--clear-config", action="store_true", help="Clear the saved config path during --install.")
@@ -491,8 +520,15 @@ def main(argv: list[str] | None = None) -> int:
         base_python = _interpreter()
         source, source_root, source_key = _installation_source()
         key = _runtime_key(source_key, base_python)
-        if args.install:
+        if args.install or args.prepare_update:
             python = _install_runtime(_data_root(), source, source_root, key, base_python)
+            if args.prepare_update:
+                subprocess.run([str(python), "-I", "-c",
+                                "from video_transcribe.mcp import create_server; create_server(contextual=True)"],
+                               cwd=_data_root(), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               text=True, timeout=30)
+                print(json.dumps({"ready": True, "python": str(python), "runtime_key": key}, ensure_ascii=False))
+                return 0
             connection = _read_connection()
             connection["python"] = base_python
             for name, tool in _media_tools().items():

@@ -41,6 +41,8 @@ python scripts/build_agent_plugin.py
 
 Скрипт собирает wheel, помещает его в игнорируемую папку `.agents/plugins/videarch/artifacts/` и создаёт `.runtime/agent-plugin/videarch-plugin.zip`. После изменений Python-ядра пересоберите wheel: установленный плагин использует его, а не незакоммиченные исходники.
 
+При наличии настроенного `rustc` сборка плагина дополнительно собирает нативный селектор кадров для поддерживаемого x86_64 хоста Windows/Linux. Без Rust сборка продолжится с Python-реализацией. Для ручной сборки используйте `python scripts/build_frame_selector.py`; `VIDEARCH_FRAME_TARGETS` принимает Rust target triple через запятую, например `VIDEARCH_FRAME_TARGETS=x86_64-pc-windows-gnu`. Библиотека появится в `.runtime/frame-selector/`. В плагин включаются платформенные DLL/`.so`; standalone wheel остаётся универсальным.
+
 После сборки запустите соответствующий нативный установщик из `.agents/plugins/videarch/`, затем зарегистрируйте локальный marketplace:
 
 ```bash

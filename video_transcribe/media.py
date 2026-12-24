@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as _datetime
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -24,6 +25,7 @@ from typing import Any, Callable
 
 Progress = Callable[[dict[str, Any]], Any] | None
 Cancelled = Callable[[], bool] | None
+_LOGGER = logging.getLogger(__name__)
 
 
 class MediaError(RuntimeError):
@@ -201,25 +203,43 @@ def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
         temp.unlink(missing_ok=True)
 
 
-def _publish_directory(staging: Path, destination: Path) -> None:
-    backup = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.old")
-    moved = False
+def _publish_frames(staging: Path, destination: Path, manifest_path: Path,
+                    manifest: dict[str, Any]) -> None:
+    """Keep the old frame directory until the atomic manifest commit succeeds."""
+    directory_backup = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.old")
+    directory_saved = False
+    staging_installed = False
     try:
         if destination.exists():
-            os.replace(destination, backup)
-            moved = True
+            os.replace(destination, directory_backup)
+            directory_saved = True
         os.replace(staging, destination)
-        if moved:
-            shutil.rmtree(backup, ignore_errors=True)
-    except Exception:
-        if moved and not destination.exists() and backup.exists():
-            os.replace(backup, destination)
+        staging_installed = True
+        _atomic_json(manifest_path, manifest)
+    except Exception as publication_error:
+        try:
+            if staging_installed:
+                os.replace(destination, staging)
+                staging_installed = False
+            if directory_saved and not destination.exists():
+                os.replace(directory_backup, destination)
+                directory_saved = False
+        except Exception as restore_error:
+            # Keep any backup that could not be restored for manual recovery.
+            raise MediaError(
+                f"Frame publication failed and the previous frame set could not be fully restored: {restore_error}",
+                code="publication_rollback_failed",
+                action="Preserve the .old frame backup directory and restore the previous frames/ directory.",
+            ) from publication_error
         raise
+    if directory_saved:
+        shutil.rmtree(directory_backup, ignore_errors=True)
 
 
 def extract_frames(source: str | os.PathLike[str], output_dir: str | os.PathLike[str], *,
                    sample_seconds: float = 1.0, checkpoint_seconds: float = 30.0,
-                   progress: Progress = None, cancelled: Cancelled = None) -> dict[str, Any]:
+                   progress: Progress = None, cancelled: Cancelled = None,
+                   _encoder: Any = None) -> dict[str, Any]:
     """Select native-resolution frames by change and periodic checkpoints."""
     if sample_seconds <= 0 or checkpoint_seconds <= 0:
         raise ValueError("sample_seconds and checkpoint_seconds must be positive")
@@ -234,7 +254,8 @@ def extract_frames(source: str | os.PathLike[str], output_dir: str | os.PathLike
     duration = probe["duration_seconds"] or 0.0
     try:
         import av
-        from PIL import Image, ImageChops, ImageStat
+        from PIL import Image
+        from .frame_selector import make_selector
     except ImportError as exc:
         raise MediaError("Frame extraction requires PyAV and Pillow.", code="missing_decoder",
                          action="Install PyAV and Pillow in the active Python environment.") from exc
@@ -242,13 +263,11 @@ def extract_frames(source: str | os.PathLike[str], output_dir: str | os.PathLike
     root.mkdir(parents=True, exist_ok=True)
     frames_target = root / "frames"
     staging = root / f".frames-{uuid.uuid4().hex}.tmp"
-    staging.mkdir()
     selected: list[dict[str, Any]] = []
-    decode_times: list[float] = []
+    decoded_frame_count = 0
     sampled_candidate_times: list[float] = []
-    last_thumbnail = None
-    next_sample = 0.0
-    next_checkpoint = 0.0
+    selector = make_selector(sample_seconds, checkpoint_seconds)
+    staging.mkdir()
     origin: float | None = None
     last_frame = None
     last_time = 0.0
@@ -259,12 +278,18 @@ def extract_frames(source: str | os.PathLike[str], output_dir: str | os.PathLike
         if video_stream is None:
             return {"frames": [], "coverage": {"status": "not_applicable", "reason": "no_video_stream",
                                                   "sample_seconds": sample_seconds}, "status": "not_applicable"}
+        video_stream.thread_type = "AUTO"
+        frame_encoder = _encoder
+        sample_aspect_ratio = getattr(video_stream, "sample_aspect_ratio", None)
+        if sample_aspect_ratio is not None and float(sample_aspect_ratio) != 1.0:
+            frame_encoder = None
         starts = [float(s.start_time * s.time_base) for s in container.streams
                   if s.start_time is not None and s.time_base is not None]
         origin = min(starts) if starts else (probe.get("start_time_seconds") or 0.0)
 
-        def save_frame(frame: Any, timestamp: float, reason: str) -> dict[str, Any]:
-            image = frame.to_image()
+        def save_frame(frame: Any, timestamp: float, reason: str, image: Any = None) -> dict[str, Any]:
+            if image is None:
+                image = frame.to_image()
             index = len(selected) + 1
             name = f"{index:06d}.jpg"
             path = staging / name
@@ -275,49 +300,56 @@ def extract_frames(source: str | os.PathLike[str], output_dir: str | os.PathLike
             selected.append(item)
             return item
 
+        _check_cancel(cancelled)
+        next_cancel_check = time.monotonic() + 0.2
+        last_progress = None
         for frame in container.decode(video=0):
-            _check_cancel(cancelled)
+            now = time.monotonic()
+            if now >= next_cancel_check:
+                _check_cancel(cancelled)
+                next_cancel_check = now + 0.2
             if frame.pts is None or frame.time is None:
                 continue
             timestamp = max(0.0, float(frame.time) - origin)
             last_frame, last_time = frame, timestamp
-            decode_times.append(timestamp)
-            if timestamp + 1e-6 < next_sample:
+            decoded_frame_count += 1
+            if progress is not None and (last_progress is None or now - last_progress >= 0.5):
+                _progress(progress, phase="extract_frames", processed_seconds=timestamp,
+                          duration_seconds=duration, frames_selected=len(selected))
+                last_progress = now
+            if frame_encoder is not None:
+                frame_encoder.feed(frame, origin)
+            if not selector.sample(timestamp):
                 continue
-            next_sample = timestamp + sample_seconds
             sampled_candidate_times.append(timestamp)
-            thumb = frame.to_image().convert("L").resize((160, 90), Image.Resampling.BILINEAR)
-            reason: list[str] = []
-            if not selected:
-                reason.append("first")
-            if next_checkpoint <= timestamp + 1e-6:
-                reason.append("checkpoint")
-                next_checkpoint = (math.floor(timestamp / checkpoint_seconds) + 1) * checkpoint_seconds
-            if last_thumbnail is not None:
-                diff = ImageChops.difference(thumb, last_thumbnail)
-                mean_change = sum(ImageStat.Stat(diff).mean) / 255.0
-                changed_fraction = sum(1 for value in diff.get_flattened_data() if value >= 24) / (160 * 90)
-                if mean_change >= 0.035 or changed_fraction >= 0.06:
-                    reason.append("change")
+            native_image = frame.to_image()
+            thumb = native_image.convert("L").resize((160, 90), Image.Resampling.BILINEAR)
+            reason = selector.select(timestamp, thumb.tobytes())
             if reason:
-                save_frame(frame, timestamp, "+".join(reason))
-            last_thumbnail = thumb
-            _progress(progress, phase="extract_frames", processed_seconds=timestamp,
-                      duration_seconds=duration, frames_selected=len(selected))
+                save_frame(frame, timestamp, reason, native_image)
+            del native_image, thumb
+        if decoded_frame_count == 0:
+            raise MediaError(
+                "The video stream decoded no frames with usable presentation timestamps.",
+                code="no_usable_video_frames",
+                action="Check the video timestamps or provide a playable video with valid frame timing.",
+            )
+        if frame_encoder is not None:
+            frame_encoder.finish()
         container.close()
+        final_reason = selector.finish(last_time)
         if last_frame is not None:
-            if not selected or abs(selected[-1]["start"] - last_time) > 0.001:
+            if final_reason == "last":
                 save_frame(last_frame, last_time, "last")
-            elif "last" not in selected[-1]["reason"].split("+"):
+            elif final_reason == "append" and selected and "last" not in selected[-1]["reason"].split("+"):
                 selected[-1]["reason"] += "+last"
         selected.sort(key=lambda item: (item["start"], item["id"]))
         for index, item in enumerate(selected):
             item["id"] = index + 1
             item["end"] = selected[index + 1]["start"] if index + 1 < len(selected) else max(
                 item["start"], duration or last_time)
-        _check_cancel(cancelled)
         coverage = {"status": "available", "duration_seconds": duration or last_time,
-                    "decoded_frame_count": len(decode_times), "sampled_frame_count": len(selected),
+                    "decoded_frame_count": decoded_frame_count, "sampled_frame_count": len(selected),
                     "sample_seconds": sample_seconds, "checkpoint_seconds": checkpoint_seconds,
                     "change_detection": {"thumbnail_width": 160, "thumbnail_height": 90,
                                          "mean_grayscale_delta_threshold": 0.035,
@@ -328,8 +360,8 @@ def extract_frames(source: str | os.PathLike[str], output_dir: str | os.PathLike
                     "limitations": (f"Pixel-change detection examines one decoded frame at each {sample_seconds:g}s sampling step; "
                                    "brief visual events between samples may be missed. Sampling is not OCR or scene understanding.")}
         manifest = {"schema_version": 1, "frames": selected, "coverage": coverage}
-        _publish_directory(staging, frames_target)
-        _atomic_json(root / "frames.json", manifest)
+        _check_cancel(cancelled)
+        _publish_frames(staging, frames_target, root / "frames.json", manifest)
         _progress(progress, phase="extract_frames", processed_seconds=duration or last_time,
                   duration_seconds=duration, frames_selected=len(selected), status="complete")
         return {"frames": selected, "coverage": coverage, "status": "available"}
@@ -508,7 +540,8 @@ def _validate_conversion(source_info: dict[str, Any], result: dict[str, Any], *,
 
 
 def compress_media(source: str | os.PathLike[str], output_dir: str | os.PathLike[str], *,
-                   progress: Progress = None, cancelled: Cancelled = None) -> dict[str, Any]:
+                   progress: Progress = None, cancelled: Cancelled = None,
+                   _encoder: Any = None) -> dict[str, Any]:
     """Create and validate a smaller, playable Matroska artifact."""
     source_path = Path(source).expanduser().resolve()
     root = Path(output_dir).expanduser().resolve()
@@ -527,6 +560,7 @@ def compress_media(source: str | os.PathLike[str], output_dir: str | os.PathLike
         target = media_dir / f"{stem}.{hashlib.sha256(str(source_path).encode()).hexdigest()[:10]}.compressed{ext}"
     staging = media_dir / f".{uuid.uuid4().hex}.partial{ext}"
     profile: dict[str, Any]
+    mux_args = None
     if info["kind"] == "video":
         args = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(source_path), "-map", "0:v:0",
                 "-map", "0:a?", "-map_metadata", "0", "-map_chapters", "0", "-c:v", "libx264",
@@ -535,6 +569,16 @@ def compress_media(source: str | os.PathLike[str], output_dir: str | os.PathLike
                 "-fps_mode", "cfr", "-c:a", "libopus", "-b:a", "24k", "-ac", "1",
                 "-max_muxing_queue_size", "2048",
                 "-f", "matroska", str(staging)]
+        encoded_path = getattr(_encoder, "path", None) if _encoder is not None else None
+        encoder_complete = getattr(_encoder, "completed", True) if _encoder is not None else False
+        if encoder_complete and encoded_path is not None and Path(encoded_path).is_file():
+            encoder_offset = max(0.0, float(getattr(_encoder, "offset_seconds", 0.0)))
+            mux_args = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(source_path),
+                        "-itsoffset", str(encoder_offset), "-i", str(encoded_path),
+                        "-map", "1:v:0", "-map", "0:a?",
+                        "-map_metadata", "0", "-map_chapters", "0", "-c:v", "copy",
+                        "-copyts", "-start_at_zero", "-c:a", "libopus", "-b:a", "24k", "-ac", "1",
+                        "-max_muxing_queue_size", "2048", "-f", "matroska", str(staging)]
         profile = {"container": "matroska", "video_codec": "h264", "video_encoder": "libx264",
                    "crf": 36, "preset": "medium", "max_long_edge": 960, "fps": 8,
                    "audio_codec": "opus", "audio_bitrate_per_track": "24k", "channels_per_track": 1}
@@ -544,17 +588,55 @@ def compress_media(source: str | os.PathLike[str], output_dir: str | os.PathLike
                 "-f", "matroska", str(staging)]
         profile = {"container": "matroska", "audio_codec": "opus", "audio_bitrate_per_track": "24k",
                    "channels_per_track": 1}
+    output_info = None
     try:
-        _run_ffmpeg(args, progress=progress, cancelled=cancelled, duration=duration)
-        _check_cancel(cancelled)
-        output_info = _probe_output(staging)
+        if mux_args is not None:
+            mux_callback_failed = False
+
+            def mux_progress(payload: dict[str, Any]) -> None:
+                nonlocal mux_callback_failed
+                if progress:
+                    try:
+                        progress(payload)
+                    except Exception:
+                        mux_callback_failed = True
+                        raise
+
+            try:
+                _run_ffmpeg(mux_args, progress=mux_progress, cancelled=cancelled, duration=duration)
+                _check_cancel(cancelled)
+                output_info = _probe_output(staging)
+            except MediaError as exc:
+                if isinstance(exc, MediaCancelled) or mux_callback_failed:
+                    raise
+                _check_cancel(cancelled)
+                staging.unlink(missing_ok=True)
+                _LOGGER.debug("Pre-encoded video mux failed (%s); retrying standard FFmpeg encoding.", exc.code)
+                output_info = None
+            if output_info is not None:
+                try:
+                    _validate_conversion(info, output_info,
+                                         converted_profile=staging.stat().st_size < source_size)
+                except MediaError as exc:
+                    if exc.code != "validation_failed":
+                        raise
+                    _LOGGER.debug("Pre-encoded video mux failed validation (%s); retrying standard FFmpeg encoding.",
+                                  exc.code)
+                    staging.unlink(missing_ok=True)
+                    output_info = None
         conversion_validation_error = None
-        try:
-            _validate_conversion(info, output_info, converted_profile=staging.stat().st_size < source_size)
-        except MediaError as exc:
-            if exc.code != "validation_failed":
-                raise
-            conversion_validation_error = str(exc)[:240]
+        if output_info is None:
+            _check_cancel(cancelled)
+            _run_ffmpeg(args, progress=progress, cancelled=cancelled, duration=duration)
+            _check_cancel(cancelled)
+            output_info = _probe_output(staging)
+            try:
+                _validate_conversion(info, output_info, converted_profile=staging.stat().st_size < source_size)
+            except MediaError as exc:
+                if exc.code != "validation_failed":
+                    raise
+                conversion_validation_error = str(exc)[:240]
+        _check_cancel(cancelled)
         # If conversion violates media invariants or expands, retain the exact
         # original bytes at an unambiguous safe destination path.
         if conversion_validation_error is not None or staging.stat().st_size >= source_size:

@@ -80,7 +80,7 @@ def test_project_metadata_declares_portable_minimal_runtime() -> None:
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = metadata["project"]
     assert project["name"] == "video-transcribe-agent"
-    assert project["version"] == "0.5.0"
+    assert project["version"] == "0.6.0"
     assert project["requires-python"] == ">=3.12"
     assert project["scripts"]["video-transcribe"] == "video_transcribe.cli:main"
     dependencies = "\n".join(project["dependencies"]).lower()
@@ -93,7 +93,7 @@ def test_project_metadata_declares_portable_minimal_runtime() -> None:
 def test_plugin_manifests_match_official_schemas_and_marketplace_paths() -> None:
     manifest = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
     mcp = json.loads((PLUGIN / "mcp.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "0.5.0"
+    assert manifest["version"] == "0.6.0"
     onboarding = manifest["extensions"]["com.openai"]["onboardingSkill"]
     assert onboarding.startswith("./") and ".." not in onboarding.split("/")
     assert (PLUGIN / onboarding[2:]).is_file()
@@ -319,6 +319,23 @@ def test_plugin_config_persists_overrides_and_can_be_reset(tmp_path: Path, monke
     assert server._effective_config_file() is None
 
 
+def test_prepare_update_installs_runtime_without_writing_connection(tmp_path: Path, monkeypatch, capsys) -> None:
+    server = _plugin_server_module()
+    data_root = tmp_path / "plugin-data"
+    monkeypatch.setattr(server, "_data_root", lambda: data_root)
+    monkeypatch.setattr(server, "_interpreter", lambda: "C:/Python313/python.exe")
+    monkeypatch.setattr(server, "_installation_source", lambda: (tmp_path / "release.whl", None, "wheel-new"))
+    monkeypatch.setattr(server, "_runtime_key", lambda *_args: "runtime-new")
+    installed = []
+    monkeypatch.setattr(server, "_install_runtime", lambda *args: installed.append(args) or tmp_path / "runtime/python.exe")
+    monkeypatch.setattr(server.subprocess, "run", lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0))
+    assert server.main(["--prepare-update"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["ready"] is True
+    assert installed and installed[0][3] == "runtime-new"
+    assert not (data_root / "connection.json").exists()
+
+
 def test_check_is_read_only_and_separates_bootstrap_from_media_preparation(tmp_path: Path, monkeypatch) -> None:
     server = _plugin_server_module()
     data_root = tmp_path / "unused-data-root"
@@ -531,7 +548,7 @@ def test_version_and_native_installers_are_packaged() -> None:
 
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     plugin = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == plugin["version"] == "0.5.0"
+    assert metadata["project"]["version"] == plugin["version"] == "0.6.0"
     native_files = {"install.ps1", "install.sh"}
     assert native_files.issubset({path.name for path in PLUGIN.iterdir() if path.is_file()})
     # The plugin builder copies the complete plugin tree into its ZIP package.
@@ -543,6 +560,8 @@ def test_contextual_mcp_launch_clears_pinned_archive_and_passes_contextual_flag(
     monkeypatch.setenv("VT_ARCHIVE_ROOT", str(tmp_path / "legacy-archive"))
     monkeypatch.setenv("VT_PLUGIN_DATA_ROOT", str(tmp_path / "isolated-plugin-data"))
     calls = []
+    chdir_calls = []
+    monkeypatch.setattr(server.os, "chdir", chdir_calls.append)
 
     class Process:
         def poll(self):
@@ -569,11 +588,17 @@ def test_contextual_mcp_launch_clears_pinned_archive_and_passes_contextual_flag(
     monkeypatch.setattr(server.subprocess, "Popen", fake_popen)
     assert server._run_mcp(Path(sys.executable)) == 0
     args, cwd, environment = calls[0]
-    assert args[1:3] == ["-m", "video_transcribe.mcp"]
-    assert "--contextual" in args[3:]
+    assert args[1:4] == ["-I", "-m", "video_transcribe.mcp"]
+    assert "--contextual" in args[4:]
     assert "VT_ARCHIVE_ROOT" not in environment
-    assert cwd == server.PLUGIN_ROOT
+    assert cwd == tmp_path / "isolated-plugin-data"
+    assert cwd != server.PLUGIN_ROOT
+    assert cwd.is_dir()
     assert server._data_root() == tmp_path / "isolated-plugin-data"
+    if os.name == "nt":
+        assert chdir_calls == [cwd]
+    else:
+        assert chdir_calls == []
 
 
 @pytest.mark.parametrize("config_payload", [None, "[]", "{invalid"])

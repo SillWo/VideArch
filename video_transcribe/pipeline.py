@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 import shutil
+from contextlib import ExitStack
 from pathlib import Path
+from pathlib import PureWindowsPath
 from typing import Any, Callable
 
 from .archive import RecordingArchive, _atomic, _read
@@ -44,6 +46,91 @@ def _checkpoint(path: Path, fingerprint: str):
         if isinstance(result.get("segments"), list):
             return result
     return None
+
+
+def _safe_artifact_file(folder: Path, relative: Any, *, required_prefix: str | None = None,
+                        resolved_root: Path | None = None) -> bool:
+    """Accept only existing, nonempty regular files contained in the package."""
+    if not isinstance(relative, str) or not relative:
+        return False
+    native = Path(relative)
+    windows = PureWindowsPath(relative)
+    if (native.is_absolute() or windows.is_absolute() or windows.drive
+            or any(part in {"", ".", ".."} for part in windows.parts)
+            or "\\" in relative):
+        return False
+    parts = native.parts
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        return False
+    if required_prefix is not None and (parts[0] != required_prefix or len(parts) < 2):
+        return False
+    try:
+        root = resolved_root or folder.resolve(strict=True)
+        candidate = root
+        for part in parts:
+            candidate = candidate / part
+            if candidate.is_symlink():
+                return False
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            return False
+        return resolved.stat().st_size > 0
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _valid_frames_result(folder: Path, result: Any, *, default_extractor: bool = False) -> bool:
+    """Validate frame paths; verify the native frames manifest for the built-in extractor."""
+    if not isinstance(result, dict) or not isinstance(result.get("frames"), list):
+        return False
+    frames = result["frames"]
+    if any(not isinstance(item, dict) for item in frames):
+        return False
+    coverage = result.get("coverage")
+    if coverage is not None and not isinstance(coverage, dict):
+        return False
+    status = result.get("status")
+    if status is not None and not isinstance(status, str):
+        return False
+    try:
+        resolved_root = folder.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+    if default_extractor:
+        if status != "available" or not frames or not isinstance(coverage, dict):
+            return False
+        if coverage.get("status") != "available":
+            return False
+        if any(not _safe_artifact_file(folder, item.get("path"), required_prefix="frames",
+                                       resolved_root=resolved_root) for item in frames):
+            return False
+        if not _safe_artifact_file(folder, "frames.json", resolved_root=resolved_root):
+            return False
+        on_disk = _read(resolved_root / "frames.json", None)
+        if not isinstance(on_disk, dict) or type(on_disk.get("schema_version")) is not int:
+            return False
+        if (on_disk.get("schema_version") != 1
+                or not isinstance(on_disk.get("frames"), list)
+                or not all(isinstance(item, dict) for item in on_disk["frames"])
+                or not isinstance(on_disk.get("coverage"), dict)):
+            return False
+        return on_disk["frames"] == frames and on_disk["coverage"] == coverage
+
+    for item in frames:
+        if "path" in item and not _safe_artifact_file(
+            folder, item["path"], resolved_root=resolved_root
+        ):
+            return False
+    return True
+
+
+def _set_stage_status(archive: RecordingArchive, recording_id: str, name: str,
+                      status: str, **fields: Any) -> None:
+    current = archive.get(recording_id)
+    stages = dict(current.get("stages", {}))
+    stages[name] = {"status": status, **fields}
+    archive.update(recording_id, stages=stages)
 
 
 def _terminology_instance(archive: RecordingArchive, glossary_root):
@@ -268,45 +355,118 @@ def prepare_recording(root: str | Path, recording_id: str, options: dict | None 
     archive.write_transcript(recording_id, segments, execution=execution,
                              expected_revision=starting_transcript_revision)
     frames_result = {"status": "not_applicable", "frames": []}
-    if probe.get("kind") == "video":
-        frames_fp=_fingerprint(source_sha,"extract_frames",shared.get("frame_options",{}))
-        frame_cp=_read(checkpoints/"frames.json",{})
-        valid_cp=frame_cp.get("fingerprint")==frames_fp and isinstance(frame_cp.get("result"),dict)
-        if valid_cp:
-            frames_result=frame_cp["result"]
-            if any(item.get("path") and not folder.joinpath(*Path(item["path"]).parts).is_file() for item in frames_result.get("frames",[])):
-                valid_cp=False
-        if not valid_cp:
-            current=archive.get(recording_id); stages=dict(current.get("stages",{})); stages["frames"]={"status":"active"}; archive.update(recording_id,stages=stages)
-            try: frames_result = extract_frames(source, folder, progress=emit, cancelled=check_cancel)
+    video = probe.get("kind") == "video"
+    frames_fp = _fingerprint(source_sha, "extract_frames", shared.get("frame_options", {}))
+    default_extractor = extract_frames is media.extract_frames
+    frame_cp = _read(checkpoints / "frames.json", None) if video else None
+    frame_cp_matches = isinstance(frame_cp, dict) and frame_cp.get("fingerprint") == frames_fp
+    valid_cp = (
+        video
+        and frame_cp_matches
+        and _valid_frames_result(folder, frame_cp.get("result"), default_extractor=default_extractor)
+    )
+    if valid_cp:
+        frames_result = frame_cp["result"]
+    compression_fp = _fingerprint(source_sha, "compress_media", shared.get("compression_options", {}))
+    compression_cp = _read(checkpoints / "compress_media.json", None)
+    published_media = manifest.get("media") if isinstance(manifest.get("media"), dict) else {}
+    published_profile = published_media.get("profile")
+    published_container = published_profile.get("container") if isinstance(published_profile, dict) else None
+    published_path_is_valid = _safe_artifact_file(
+        folder, published_media.get("path"), required_prefix="media"
+    )
+    compression_stage = manifest.get("stages", {}).get("compression", {})
+    compression_stage_status = (
+        compression_stage.get("status") if isinstance(compression_stage, dict) else None
+    )
+    published_media_reusable = bool(
+        isinstance(published_profile, dict)
+        and published_profile
+        and compression_stage_status in {"active", "ready"}
+        and published_path_is_valid
+    )
+    compressed_published = bool(
+        isinstance(published_profile, dict)
+        and published_profile
+        and published_container != "original"
+        and published_media_reusable
+    )
+    if video and default_extractor and compressed_published and not valid_cp:
+        raise PipelineFailure(
+            "frames",
+            {
+                "code": "native_frames_checkpoint_unavailable",
+                "details": (
+                    "The native frame checkpoint is missing or invalid, and the original video has already "
+                    "been replaced by compressed media. Restore the original recording or its valid native "
+                    "frames checkpoint before resuming."
+                ),
+            },
+        )
+    checkpoint_result = compression_cp.get("result") if isinstance(compression_cp, dict) else None
+    checkpoint_path = checkpoint_result.get("path") if isinstance(checkpoint_result, dict) else None
+    valid_compression_cp = (
+        isinstance(compression_cp, dict)
+        and compression_cp.get("fingerprint") == compression_fp
+        and isinstance(checkpoint_result, dict)
+        and isinstance(published_profile, dict)
+        and bool(published_profile)
+        and isinstance(published_media.get("path"), str)
+        and checkpoint_path == published_media.get("path")
+        and published_path_is_valid
+    )
+    with ExitStack() as stack:
+        media_kwargs = {"progress": emit, "cancelled": check_cancel}
+        if (video and not valid_cp and not valid_compression_cp
+                and not published_media_reusable and default_extractor
+                and compress_media is media.compress_media):
+            from .frame_encode import FrameEncoder
+            encoder = stack.enter_context(FrameEncoder(folder))
+            media_kwargs["_encoder"] = encoder
+        if video:
+            if not valid_cp:
+                _set_stage_status(archive, recording_id, "frames", "active")
+                try:
+                    frames_result = extract_frames(source, folder, **media_kwargs)
+                except Exception:
+                    _set_stage_status(archive, recording_id, "frames", "failed")
+                    raise
+                _atomic(checkpoints / "frames.json", {"fingerprint": frames_fp, "result": frames_result})
+                emit({"phase": "frames", "status": "checkpoint_saved", "checkpoint_path": str(checkpoints / "frames.json")})
+            _set_stage_status(
+                archive, recording_id, "frames", frames_result.get("status", "ready"),
+                fingerprint=frames_fp,
+            )
+        if valid_compression_cp:
+            compressed = checkpoint_result
+        elif published_media_reusable:
+            compressed = dict(published_media)
+            _atomic(checkpoints / "compress_media.json", {"fingerprint": compression_fp, "result": compressed})
+        else:
+            _set_stage_status(archive, recording_id, "compression", "active")
+            try:
+                compressed = compress_media(source, folder, **media_kwargs)
             except Exception:
-                current=archive.get(recording_id); stages=dict(current.get("stages",{})); stages["frames"]={"status":"failed"}; archive.update(recording_id,stages=stages)
+                _set_stage_status(archive, recording_id, "compression", "failed")
                 raise
-            _atomic(checkpoints/"frames.json",{"fingerprint":frames_fp,"result":frames_result})
-            emit({"phase":"frames","status":"checkpoint_saved","checkpoint_path":str(checkpoints/"frames.json")})
-        current=archive.get(recording_id); stages=dict(current.get("stages",{})); stages["frames"]={"status":frames_result.get("status","ready"),"fingerprint":frames_fp}; archive.update(recording_id,stages=stages)
-    # Screenshots are now durable; compression always reads the archival package copy.
-    compression_fp=_fingerprint(source_sha,"compress_media",shared.get("compression_options",{}))
-    compression_cp=_read(checkpoints/"compress_media.json",{})
-    if compression_cp.get("fingerprint")==compression_fp:
-        compressed=compression_cp["result"]
-    elif manifest.get("media",{}).get("profile") and manifest.get("stages",{}).get("compression",{}).get("status")=="ready":
-        compressed={**manifest["media"],"path":manifest["media"]["path"]}
-        _atomic(checkpoints/"compress_media.json",{"fingerprint":compression_fp,"result":compressed})
-    else:
-        current=archive.get(recording_id); stages=dict(current.get("stages",{})); stages["compression"]={"status":"active"}; archive.update(recording_id,stages=stages)
-        try: compressed = compress_media(source, folder, progress=emit, cancelled=check_cancel)
-        except Exception:
-            current=archive.get(recording_id); stages=dict(current.get("stages",{})); stages["compression"]={"status":"failed"}; archive.update(recording_id,stages=stages)
-            raise
-        archive.publish_media(recording_id, compressed)
-        new_media = folder.joinpath(*Path(compressed["path"]).parts)
-        _atomic(checkpoints/"compress_media.json",{"fingerprint":compression_fp,"result":compressed})
-        old_media = folder.joinpath(*Path(rel).parts)
-        if old_media != new_media and old_media.is_file() and old_media.is_relative_to((folder / "media").resolve()):
-            old_media.unlink()
-    current=archive.get(recording_id); stages=dict(current.get("stages",{})); stages.update({"transcript":{"status":"ready"},"media":{"status":"ready"},"compression":{"status":"ready","fingerprint":compression_fp},"summary":{"status":"pending"},"pipeline":{"status":"awaiting_summary","fingerprint":pipeline_fp}})
-    archive.update(recording_id, stages=stages, language=final_language, duration_seconds=final_duration)
+            archive.publish_media(recording_id, compressed)
+            new_media = folder.joinpath(*Path(compressed["path"]).parts)
+            _atomic(checkpoints / "compress_media.json", {"fingerprint": compression_fp, "result": compressed})
+            old_media = folder.joinpath(*Path(rel).parts)
+            if old_media != new_media and old_media.is_file() and old_media.is_relative_to((folder / "media").resolve()):
+                old_media.unlink()
+    current = archive.get(recording_id)
+    stages = dict(current.get("stages", {}))
+    stages.update({
+        "transcript": {"status": "ready"},
+        "media": {"status": "ready"},
+        "compression": {"status": "ready", "fingerprint": compression_fp},
+        "summary": {"status": "pending"},
+        "pipeline": {"status": "awaiting_summary", "fingerprint": pipeline_fp},
+    })
+    archive.update(
+        recording_id, stages=stages, language=final_language, duration_seconds=final_duration
+    )
     if audio_path.is_file() and audio_path != source and audio_path.is_relative_to(work.resolve()):
         audio_path.unlink()
     engine = terminology_engine

@@ -31,6 +31,9 @@ jobs:
           python-version: '3.13'
           cache: pip
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install FFmpeg (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -45,5 +48,10 @@ jobs:
       - name: Install package and test dependencies
         run: python -m pip install -e ".[test]"
 
+      - name: Build native frame selector
+        run: python scripts/build_frame_selector.py
+
       - name: Run tests
+        env:
+          VIDEARCH_FRAME_SELECTOR_LIB: ${{ github.workspace }}/.runtime/frame-selector/frame_selector-x86_64${{ runner.os == 'Windows' && '.dll' || '.so' }}
         run: python -m pytest -q -rs

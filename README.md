@@ -32,6 +32,47 @@ codex plugin add videarch@videarch
 
 4. Откройте локальный чат нужного проекта. Где Codex поддерживает onboarding плагинов, выберите предложенную настройку VideArch; иначе попросите: «Настрой VideArch для этого проекта». Локальный stdio-сервер и архив должны быть доступны на этом компьютере; установка плагина не предоставляет доступ из веб-, мобильных или облачных чатов.
 
+## Обновление
+
+При запуске плагин проверяет GitHub Releases и может сообщить о новой версии и показать список изменений. После успешной проверки результат кэшируется на 24 часа. При ошибке проверка повторится при следующем запуске, если с последней попытки прошло не менее 15 минут. Проверка не запускается по повторяющемуся таймеру. Установка и откат выполняются только по вашей явной просьбе. Вы можете попросить:
+
+- «Проверь обновления VideArch» — проверить доступность версии и прочитать изменения.
+- «Обнови VideArch» — установить найденную версию. После установки переподключите плагин или перезапустите Codex.
+- «Откати обновление VideArch» — вернуться к предыдущему runtime, если он ещё сохранён.
+
+Уведомление также доступно при запросе `archive_setup_status`. Проверка отправляет только запрос к GitHub, без данных архива, и ничего не устанавливает. `VT_UPDATE_CHECK=0` отключает проверку при запуске.
+
+Для первого перехода с версии 0.5.0 или более ранней скачайте из [Releases](https://github.com/SillWo/VideArch/releases/latest) `videarch-marketplace-<версия>.zip` версии 0.6.0 или новее и распакуйте его в новую постоянную папку. Перед переходом закройте активные сессии Codex, использующие VideArch. Команды запускайте во внешнем терминале из новой папки распаковки. Сохраните старую папку и runtime до успешной проверки новой установки.
+
+Windows, PowerShell из корня распаковки:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .agents/plugins/videarch/install.ps1
+if ($LASTEXITCODE -ne 0) { throw "VideArch native installer failed" }
+codex plugin marketplace remove videarch
+if ($LASTEXITCODE -ne 0) { throw "Could not remove old VideArch marketplace" }
+codex plugin marketplace add .
+if ($LASTEXITCODE -ne 0) { throw "Could not add new VideArch marketplace" }
+codex plugin add videarch@videarch
+if ($LASTEXITCODE -ne 0) { throw "Could not install VideArch plugin" }
+codex plugin list --marketplace videarch --json
+if ($LASTEXITCODE -ne 0) { throw "Could not verify VideArch plugin" }
+```
+
+Linux, Bash из корня распаковки:
+
+```bash
+bash ./.agents/plugins/videarch/install.sh && \
+codex plugin marketplace remove videarch && \
+codex plugin marketplace add . && \
+codex plugin add videarch@videarch && \
+codex plugin list --marketplace videarch --json
+```
+
+В JSON от `codex plugin list --marketplace videarch --json` проверьте, что установлена ожидаемая версия и `enabled` равно `true`. Если любая команда завершается ошибкой, остановитесь. Сохраните папку со старой версией и её окружение Python. Команда `codex plugin marketplace remove` отменяет регистрацию marketplace в Codex. После проверки переподключите плагин или перезапустите Codex.
+
+Предыдущая папка плагина и её окружение Python сохраняются до завершения перехода. Если возникла проблема во время первого ручного перехода, откройте старую папку. Если новая регистрация marketplace ещё есть, удалите её командой `codex plugin marketplace remove videarch`, затем из старой папки выполните `codex plugin marketplace add .` и `codex plugin add videarch@videarch`. После обновления через инструмент попросите «Откати обновление VideArch», пока предыдущая папка и окружение сохранены. Если при запрошенном откате прежнее окружение отсутствует, текущая установка останется на месте, а Codex предложит вручную переустановить прежний выпуск. Git-команды для обновления не используются. Обновление сохраняет настройки, архивы и веса моделей. Модели и системные зависимости настраиваются отдельно.
+
 ## Модели и архивы
 
 GigaAM v4 E2E CTC — единственная ASR-модель; она распознаёт русскую и английскую речь и возвращает пунктуацию с регистром. Nemotron и WeSpeaker выполняют диаризацию по умолчанию, E5 обеспечивает семантический поиск. WeSpeaker можно отключить только явно через `roles.diarization.wespeaker_enabled=false`. Отдельная модель Kontur используется только при явной настройке пунктуации. Перед загрузкой агент объясняет выбранные модели. После он сообщает, что скачано, переиспользовано или требует настройки.

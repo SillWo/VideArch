@@ -24,6 +24,7 @@ def test_release_assembly_layout_and_checksums(tmp_path: Path) -> None:
         z.writestr("skills/add-recording/SKILL.md", "skill")
         z.writestr("skills/search-meetings/SKILL.md", "skill")
         z.writestr("skills/setup-archive/SKILL.md", "skill")
+        z.writestr("skills/update-plugin/SKILL.md", "skill")
         z.write(wheel, "artifacts/" + wheel.name)
     source = tmp_path / "plugin-source"
     (source / "artifacts").mkdir(parents=True)
@@ -82,7 +83,7 @@ def test_release_rejects_noncanonical_plugin_wheel_path(tmp_path: Path) -> None:
         for name in (
             "plugin.json", "mcp.json", "server.py", "install.ps1", "install.sh",
             "references/archive-setup.md", "skills/add-recording/SKILL.md",
-            "skills/search-meetings/SKILL.md", "skills/setup-archive/SKILL.md",
+            "skills/search-meetings/SKILL.md", "skills/setup-archive/SKILL.md", "skills/update-plugin/SKILL.md",
         ):
             z.writestr(name, "{}")
         z.write(wheel, "artifacts/nested/" + wheel.name)

@@ -46,7 +46,8 @@ def assemble_release(output_dir: Path, version: str, plugin_zip: Path, wheel: Pa
             raise ValueError("Wheel metadata does not match the release version/distribution")
     allowed = {"plugin.json", "mcp.json", "server.py", "install.ps1", "install.sh",
                "references/archive-setup.md", "skills/add-recording/SKILL.md",
-               "skills/search-meetings/SKILL.md", "skills/setup-archive/SKILL.md"}
+               "skills/search-meetings/SKILL.md", "skills/setup-archive/SKILL.md", "skills/update-plugin/SKILL.md"}
+    optional_native = {"artifacts/frame_selector-x86_64.dll", "artifacts/frame_selector-x86_64.so"}
     with zipfile.ZipFile(plugin_zip) as package:
         names = package.namelist()
         entries = set(names)
@@ -56,7 +57,7 @@ def assemble_release(output_dir: Path, version: str, plugin_zip: Path, wheel: Pa
         wheel_entries = [name for name in names if name.endswith(".whl")]
         if allowed - entries or wheel_entries != [wheel_path]:
             raise ValueError("Plugin ZIP has an invalid root layout or wheel count")
-        if any(name not in allowed and name != wheel_path for name in entries):
+        if any(name not in allowed and name != wheel_path and name not in optional_native for name in entries):
             raise ValueError("Plugin ZIP contains files outside the release allowlist")
         bundled = package.read(wheel_path)
         if bundled != wheel.read_bytes():

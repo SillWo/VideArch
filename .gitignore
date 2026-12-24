@@ -9,6 +9,8 @@ build/
 dist/
 *.egg-info/
 .agents/plugins/videarch/artifacts/*.whl
+.agents/plugins/videarch/artifacts/frame_selector-x86_64.dll
+.agents/plugins/videarch/artifacts/frame_selector-x86_64.so
 # Local archive data, settings, and media
 /.video-transcribe/
 /.videarch/

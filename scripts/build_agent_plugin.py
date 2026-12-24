@@ -11,6 +11,10 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+try:
+    from .build_frame_selector import build as build_frame_selector
+except ImportError:  # Running this file directly from the scripts directory.
+    from build_frame_selector import build as build_frame_selector
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +23,7 @@ DEFAULT_OUTPUT = REPO_ROOT / ".runtime" / "agent-plugin" / "videarch-plugin.zip"
 PLUGIN_FILES = (
     "plugin.json", "mcp.json", "server.py", "install.ps1", "install.sh",
     "references/archive-setup.md", "skills/add-recording/SKILL.md",
-    "skills/search-meetings/SKILL.md", "skills/setup-archive/SKILL.md",
+    "skills/search-meetings/SKILL.md", "skills/setup-archive/SKILL.md", "skills/update-plugin/SKILL.md",
 )
 
 
@@ -35,6 +39,10 @@ def build(output: Path) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="videarch-plugin-") as temporary:
         temporary_root = Path(temporary)
+        native_outputs = build_frame_selector(
+            require=os.environ.get("VIDEARCH_FRAME_TARGETS") is not None,
+            output_dir=temporary_root / "frame-selector",
+        )
         wheel_dir = temporary_root / "wheel"
         wheel_dir.mkdir()
         subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", ".",
@@ -47,10 +55,14 @@ def build(output: Path) -> Path:
         # checkout. Keep its launcher self-contained as well as bundling the ZIP.
         source_artifacts = PLUGIN_SOURCE / "artifacts"
         source_artifacts.mkdir(exist_ok=True)
+        for stale_native in (*source_artifacts.glob("frame_selector-x86_64.dll"), *source_artifacts.glob("frame_selector-x86_64.so")):
+            stale_native.unlink()
         for stale_wheel in source_artifacts.glob("video_transcribe_agent-*.whl"):
             if stale_wheel.name != wheels[0].name:
                 stale_wheel.unlink()
         shutil.copy2(wheels[0], source_artifacts / wheels[0].name)
+        for native in native_outputs:
+            shutil.copy2(native, source_artifacts / native.name)
 
         package_root = temporary_root / "package"
         package_root.mkdir()
@@ -64,6 +76,8 @@ def build(output: Path) -> Path:
         artifacts = package_root / "artifacts"
         artifacts.mkdir(exist_ok=True)
         shutil.copy2(wheels[0], artifacts / wheels[0].name)
+        for native in native_outputs:
+            shutil.copy2(native, artifacts / native.name)
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=8) as archive:
             for path in sorted(package_root.rglob("*")):
                 if path.is_file():

@@ -287,6 +287,12 @@ class ArchiveSetup:
         return {key: item for key, item in value.items() if key not in excluded}
 
     def configure(self, context: dict, archive_root: str | None = None, action: str = "create", confirmed: bool = False) -> dict:
+        # Path identity and the registry's first-setup decision must be resolved
+        # under the same process and interprocess lock as the eventual writes.
+        with _registry_lock(self.registry_path.with_name("archives.lock")):
+            return self._configure_locked(context, archive_root, action, confirmed)
+
+    def _configure_locked(self, context: dict, archive_root: str | None, action: str, confirmed: bool) -> dict:
         if action not in {"create", "connect"}: raise ValueError("action must be 'create' or 'connect'")
         key, context_value, candidates = self._context(context)
         explicit = isinstance(context, dict) and context.get("kind") == "explicit"
@@ -302,60 +308,59 @@ class ArchiveSetup:
                 if not chosen: raise ValueError("Project archive must be meeting-archive under one of the selected roots")
                 for part in (chosen[0], chosen[0] / "meeting-archive"):
                     if part.is_symlink(): raise ValueError("Project archive must not traverse symlinks or reparse points")
-        with _registry_lock(self.registry_path.with_name("archives.lock")):
-            # Read readiness and decide whether this is the implicit first setup
-            # while holding the same lock used to publish its marker and binding.
-            # Otherwise a concurrent first caller can make a second caller see
-            # an occupied target but a stale needs_setup state.
-            state = self.status(context)
-            if state["status"] == "ready" and state.get("archive_root") == str(target):
-                shared = self._load_model_settings()
-                if shared:
-                    self.state_root.mkdir(parents=True, exist_ok=True)
-                    _atomic_json(self.state_root / "model-settings.json", shared)
-                return state
-            default_target_empty = not target.exists() or (target.is_dir() and not any(target.iterdir()))
-            auto_first = not explicit and state["status"] == "needs_setup" and action == "create" and not archive_root and default_target_empty
-            if not confirmed and not auto_first:
-                return self._result("needs_setup", str(target), key, candidates, "Explicit confirmation is required")
-            try:
-                pending_registry = self._registry().get("pending_relocations", {})
-                if any(os.path.normcase(str(Path(item.get("destination", "")).resolve())) == os.path.normcase(str(target))
-                       for item in pending_registry.values()):
-                    return self._result("needs_recovery", str(target), key, candidates,
-                                        "This destination is reserved by a confirmed archive relocation")
-            except ValueError as exc:
-                return self._result("needs_recovery", str(target), key, candidates, str(exc))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.is_symlink(): raise ValueError("Archive root must not be a symlink")
-            if action == "create":
-                if target.exists() and any(target.iterdir()):
-                    marker = self._marker(target)
-                    if not marker: raise ValueError("Refusing to overwrite an unrelated non-empty directory")
-                    archive_id = marker["archive_id"]
-                else:
-                    target.mkdir(parents=True, exist_ok=True)
-                    archive_id = str(uuid.uuid4())
-                    _atomic_json(target / "archive.json", {"schema_version": 1, "archive_id": archive_id})
-            else:
+        # Read readiness and decide whether this is the implicit first setup
+        # while holding the same lock used to publish its marker and binding.
+        # Otherwise a concurrent first caller can make a second caller see
+        # an occupied target but a stale needs_setup state.
+        state = self.status(context)
+        if state["status"] == "ready" and os.path.normcase(state.get("archive_root", "")) == os.path.normcase(str(target)):
+            shared = self._load_model_settings()
+            if shared:
+                self.state_root.mkdir(parents=True, exist_ok=True)
+                _atomic_json(self.state_root / "model-settings.json", shared)
+            return state
+        default_target_empty = not target.exists() or (target.is_dir() and not any(target.iterdir()))
+        auto_first = not explicit and state["status"] == "needs_setup" and action == "create" and not archive_root and default_target_empty
+        if not confirmed and not auto_first:
+            return self._result("needs_setup", str(target), key, candidates, "Explicit confirmation is required")
+        try:
+            pending_registry = self._registry().get("pending_relocations", {})
+            if any(os.path.normcase(str(Path(item.get("destination", "")).resolve())) == os.path.normcase(str(target))
+                   for item in pending_registry.values()):
+                return self._result("needs_recovery", str(target), key, candidates,
+                                    "This destination is reserved by a confirmed archive relocation")
+        except ValueError as exc:
+            return self._result("needs_recovery", str(target), key, candidates, str(exc))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink(): raise ValueError("Archive root must not be a symlink")
+        if action == "create":
+            if target.exists() and any(target.iterdir()):
                 marker = self._marker(target)
-                if marker:
-                    archive_id = marker["archive_id"]
-                elif confirmed and target.is_dir() and (target / "meetings").is_dir():
-                    owned = {"meetings", "settings.json", "catalog.sqlite3", "catalog.sqlite3-wal", "catalog.sqlite3-shm",
-                             "jobs.sqlite3", "jobs.sqlite3-wal", "jobs.sqlite3-shm", ".archive.lock", ".job-coordinator.lock",
-                             "logs", "cache", "models", "runtime", "runtimes"}
-                    if any(item.name not in owned for item in target.iterdir()):
-                        raise ValueError("Refusing to adopt archive containing unrelated files")
-                    archive_id = str(uuid.uuid4())
-                    _atomic_json(target / "archive.json", {"schema_version": 1, "archive_id": archive_id})
-                else:
-                    raise ValueError("Connect requires a recognizable archive with meetings/; confirmation is required to mark it")
-            if not explicit:
-                registry = self._registry()
-                registry["bindings"][key] = {"archive_root": str(target), "archive_id": archive_id}
-                if isinstance(context, dict) and context.get("kind") == "personal": registry["personal_workspace_root"] = context_value[0]
-                _atomic_json(self.registry_path, registry)
+                if not marker: raise ValueError("Refusing to overwrite an unrelated non-empty directory")
+                archive_id = marker["archive_id"]
+            else:
+                target.mkdir(parents=True, exist_ok=True)
+                archive_id = str(uuid.uuid4())
+                _atomic_json(target / "archive.json", {"schema_version": 1, "archive_id": archive_id})
+        else:
+            marker = self._marker(target)
+            if marker:
+                archive_id = marker["archive_id"]
+            elif confirmed and target.is_dir() and (target / "meetings").is_dir():
+                owned = {"meetings", "settings.json", "catalog.sqlite3", "catalog.sqlite3-wal", "catalog.sqlite3-shm",
+                         "jobs.sqlite3", "jobs.sqlite3-wal", "jobs.sqlite3-shm", ".archive.lock", ".job-coordinator.lock",
+                         "logs", "cache", "models", "runtime", "runtimes"}
+                if any(item.name not in owned for item in target.iterdir()):
+                    raise ValueError("Refusing to adopt archive containing unrelated files")
+                archive_id = str(uuid.uuid4())
+                _atomic_json(target / "archive.json", {"schema_version": 1, "archive_id": archive_id})
+            else:
+                raise ValueError("Connect requires a recognizable archive with meetings/; confirmation is required to mark it")
+        if not explicit:
+            registry = self._registry()
+            registry["bindings"][key] = {"archive_root": str(target), "archive_id": archive_id}
+            if isinstance(context, dict) and context.get("kind") == "personal": registry["personal_workspace_root"] = context_value[0]
+            _atomic_json(self.registry_path, registry)
         shared = self._load_model_settings()
         if shared:
             self.state_root.mkdir(parents=True, exist_ok=True)
