@@ -308,7 +308,7 @@ def run_speech(
                 },
             ) from exc
 
-    def validate_windows(result):
+    def validate_windows(result, *, initial=0.0):
         try:
             if (
                 not isinstance(result, dict)
@@ -322,7 +322,7 @@ def run_speech(
                 )
             import math
 
-            previous = 0.0
+            previous = float(initial)
             for i, win in enumerate(result["windows"]):
                 if not isinstance(win, dict) or win.get("i") != i:
                     raise ValueError("Window indices must be consecutive")
@@ -496,6 +496,7 @@ def run_speech(
                     from .diarization.meeting import process_windowed
 
                     vector_execution = {}
+                    local_window_count = 0
 
                     def vectorize(spans):
                         response = run(
@@ -522,6 +523,67 @@ def run_speech(
                             )
                         return {int(k): v for k, v in vectors.items()}
 
+                    def rerun_window(center, duration):
+                        nonlocal local_window_count
+                        if is_cancelled():
+                            raise InterruptedError("Diarization cancelled.")
+                        if type(duration) not in (int, float) or duration not in (16, 30):
+                            raise ValueError("Local diarization duration must be 16 or 30 seconds")
+                        duration = int(duration)
+                        import math
+
+                        if type(center) not in (int, float) or not math.isfinite(center):
+                            raise ValueError("Local diarization center must be finite")
+                        total_duration = max(float(win["h"]) for win in dresult["windows"])
+                        if not 0 <= center <= total_duration:
+                            raise ValueError("Local diarization center is outside the meeting")
+                        response = run(
+                            "diarization",
+                            audio_path,
+                            {"center": center, "duration": duration},
+                            {**diar_opts, "output_kind": "voice_window"},
+                        )
+                        if not isinstance(response, dict) or not isinstance(
+                            response.get("window"), dict
+                        ):
+                            raise ValueError(
+                                "Local diarization must return one window and execution metadata"
+                            )
+                        window = response["window"]
+                        if set(window) != {"i", "l", "h", "start", "end", "ts"}:
+                            raise ValueError("Local diarization returned unexpected window fields")
+                        l, h = window.get("l"), window.get("h")
+                        expected_length = min(float(duration), total_duration)
+                        expected_start = min(
+                            max(float(center) - expected_length / 2, 0.0),
+                            total_duration - expected_length,
+                        )
+                        if (
+                            type(l) not in (int, float)
+                            or type(h) not in (int, float)
+                            or not math.isfinite(l)
+                            or not math.isfinite(h)
+                            or l < 0
+                            or h > total_duration
+                            or abs((h - l) - expected_length) > 1 / 16000
+                            or abs(l - expected_start) > 1 / 16000
+                            or window.get("start") != l
+                            or window.get("end") != h
+                        ):
+                            raise ValueError("Local diarization returned invalid window bounds")
+                        turns = window.get("ts")
+                        if not isinstance(turns, list):
+                            raise ValueError("Local diarization window must contain a turn list")
+                        validate_windows(
+                            {
+                                "schema_version": 3,
+                                "windows": [window],
+                            },
+                            initial=l,
+                        )
+                        local_window_count += 1
+                        return window
+
                     attributed = process_windowed(
                         asr_result["segments"],
                         dresult["windows"],
@@ -529,11 +591,16 @@ def run_speech(
                         policy=options.get("attribution_policy"),
                         cancelled=is_cancelled,
                         vectorize=vectorize,
+                        rerun=rerun_window,
                     )
                     if isinstance(attributed, dict):
                         attributed.setdefault("execution", {})["wespeaker"] = (
                             vector_execution
                         )
+                        attributed["execution"]["local_diarization"] = {
+                            "windows": local_window_count,
+                            "full_attention": True,
+                        }
                 else:
                     attributed = process(
                         asr_result["segments"],
@@ -582,6 +649,14 @@ def run_speech(
             execution["speaker_attribution"]["wespeaker"] = attributed.get(
                 "execution", {}
             ).get("wespeaker", {})
+            local_diarization = attributed.get("execution", {}).get(
+                "local_diarization"
+            )
+            if isinstance(local_diarization, dict):
+                execution["speaker_attribution"]["local_diarization"] = {
+                    "windows": int(local_diarization.get("windows", 0)),
+                    "full_attention": local_diarization.get("full_attention") is True,
+                }
         mark_ready("speaker_attribution", afp)
     execution["diarization"] = dresult.get("execution", {})
     # Punctuation runner compatibility is maintained; original ASR metadata is retained by id.

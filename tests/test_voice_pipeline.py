@@ -65,6 +65,91 @@ def test_windowed_cache_vectors_and_warm_resume(tmp_path):
     assert resumed["segments"][0]["text"] == "hello"
 
 
+def test_local_voice_rerun_refines_one_word_and_reuses_attribution(tmp_path):
+    import math
+
+    source = tmp_path / "audio.wav"
+    source.write_bytes(b"audio")
+    archive = RecordingArchive(tmp_path / "archive")
+    recording_id = archive.import_file(source)["recording_id"]
+    calls = []
+    vector_calls = 0
+    e1 = [1.0] + [0.0] * 255
+    e2 = [0.0, 1.0] + [0.0] * 254
+
+    def runner(stage, _source, _workdir, options, *, input_data=None, **kwargs):
+        nonlocal vector_calls
+        kind = options.get("output_kind")
+        calls.append((stage, kind, input_data))
+        if stage == "asr":
+            words = [
+                {"word_id": "w1", "start": 1.8, "end": 2.2, "text": "first"},
+                {"word_id": "w2", "start": 13.8, "end": 14.2, "text": "target"},
+                {"word_id": "w3", "start": 47.8, "end": 48.2, "text": "last"},
+            ]
+            return {"segments": [{"id": "s", "start": 1.8, "end": 48.2,
+                                   "text": "first target last", "words": words}]}
+        if kind == "intervals":
+            return {
+                "windows": [{"i": 0, "l": 0, "start": 0, "end": 90, "h": 90,
+                             "ts": [{"start": 0, "end": 36.16, "speaker": 1},
+                                    {"start": 40, "end": 76.16, "speaker": 2}]}],
+                "execution": {}, "schema_version": 3,
+            }
+        if kind == "voice_vectors":
+            vector_calls += 1
+            requested = input_data["spans"]
+            vectors = {}
+            for key, spans in requested.items():
+                count = max(1, math.ceil(sum(b - a for a, b in spans) / 600))
+                if vector_calls == 1 and int(key) == 1:
+                    values = [e1.copy() for _ in range(count)]
+                    if len(values) >= 3:
+                        values[2] = e2.copy()
+                elif vector_calls == 1:
+                    values = [e2.copy() for _ in range(count)]
+                else:
+                    values = [e2.copy() for _ in range(count)]
+                vectors[int(key)] = values
+            return {"vectors": vectors, "execution": {"provider": "fake"}}
+        if kind == "voice_window":
+            center, duration = input_data["center"], input_data["duration"]
+            start = min(max(center - duration / 2, 0), 90 - duration)
+            end = start + duration
+            channel = 3 if duration == 30 else 5
+            return {"window": {"i": 0, "l": start, "start": start, "end": end,
+                               "h": end,
+                               "ts": [{"start": start, "end": end, "speaker": channel}]},
+                    "execution": {"full_attention": True}}
+        return {"segments": input_data["segments"]}
+
+    options = {"roles": {"diarization": {"wespeaker_model": "local.onnx"}}}
+    result = run_speech(
+        archive, recording_id, source, options, source_sha="hash", stage_runner=runner
+    )
+    words = {
+        word.get("id", word.get("word_id")): word
+        for segment in result["segments"]
+        for word in segment.get("words", [])
+    }
+    assert words["w1"]["attribution"]["speaker"] == "speaker_1"
+    assert words["w2"]["attribution"]["speaker"] == "speaker_2"
+    assert words["w3"]["attribution"]["speaker"] == "speaker_2"
+    assert (words["w2"]["start"], words["w2"]["end"], words["w2"]["text"]) == (
+        13.8, 14.2, "target"
+    )
+    assert sum(stage == "diarization" and kind == "voice_window" for stage, kind, _ in calls) == 2
+    checkpoints = archive.directory(recording_id) / "work" / "checkpoints"
+    for name in ("intervals.json", "speaker_attribution.json"):
+        assert '"vectors"' not in (checkpoints / name).read_text(encoding="utf-8")
+    call_count = len(calls)
+    resumed = run_speech(
+        archive, recording_id, None, options, source_sha="hash", stage_runner=runner
+    )
+    assert len(calls) == call_count
+    assert resumed["segments"] == result["segments"]
+
+
 def test_wespeaker_empty_path_is_invalid(tmp_path):
     source = tmp_path / "audio.wav"
     source.write_bytes(b"audio")

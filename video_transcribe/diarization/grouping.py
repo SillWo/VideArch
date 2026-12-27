@@ -1,7 +1,9 @@
 """Deterministic, conservative clustering of diarization chains."""
 
 
-def group_chains(first, seconds, vectors, conflicts, *, cancelled=None):
+def group_chains(
+    first, seconds, vectors, conflicts, *, cancelled=None, _with_profiles=False
+):
     """Return stable speaker labels and JSON-safe diagnostics for chains."""
     import numpy as np
 
@@ -151,4 +153,45 @@ def group_chains(first, seconds, vectors, conflicts, *, cancelled=None):
         else:
             labels[key] = group_id
             details[key].update(reason="attached", group=group_id)
+    if _with_profiles:
+        return labels, details, centers, chain_similarity
     return labels, details
+
+
+def group_chains_with_matches(
+    first, seconds, vectors, conflicts, positive_overlap_conflicts, *, cancelled=None
+):
+    """Return existing grouping plus direct, non-overlapping acoustic hints."""
+    import math
+
+    labels, details, centers, similarity = group_chains(
+        first, seconds, vectors, conflicts, cancelled=cancelled, _with_profiles=True
+    )
+    positive = {frozenset(pair) for pair in positive_overlap_conflicts}
+
+    members = {}
+    for chain, label in labels.items():
+        if label is not None:
+            members.setdefault(label, []).append(chain)
+    hints = set()
+    ids = sorted(members)
+    for i, left_id in enumerate(ids):
+        if cancelled is not None and cancelled():
+            raise InterruptedError("voice grouping cancelled")
+        for right_id in ids[i + 1 :]:
+            left, right = members[left_id], members[right_id]
+            if any(frozenset((a, b)) in positive for a in left for b in right):
+                continue
+            total = weight_sum = 0.0
+            for a in left:
+                if centers.get(a) is None or float(seconds.get(a, 0) or 0) < 2:
+                    continue
+                for b in right:
+                    if centers.get(b) is None or float(seconds.get(b, 0) or 0) < 2:
+                        continue
+                    weight = math.sqrt(float(seconds[a]) * float(seconds[b]))
+                    total += weight * similarity(a, b)
+                    weight_sum += weight
+            if weight_sum and total / weight_sum >= 0.60:
+                hints.add((min(left_id, right_id), max(left_id, right_id)))
+    return labels, details, hints

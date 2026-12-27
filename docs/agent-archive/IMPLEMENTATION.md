@@ -107,9 +107,13 @@ small task adapters. No fake model implementations in production.
 input_data=None, progress=None, cancelled=None) -> dict` executes a concrete adapter.
 Stages are `asr`, `diarization`, `punctuation`. ASR returns `segments`, `language`,
 `duration_seconds`, `execution`. With `output_kind=intervals`, diarization returns
-overlapping activity intervals and execution diagnostics. The compatibility API
-also supports diarized segments. The model-independent `speaker_attribution`
-stage runs deterministic CPU calculations over the two outputs. Punctuation
+overlapping activity intervals and execution diagnostics. `output_kind=voice_vectors`
+returns WeSpeaker embeddings for requested spans. `output_kind=voice_window` accepts
+one center and a 16- or 30-second duration and returns one temporary, full-attention
+Nemotron window with absolute meeting times. The compatibility API also supports
+diarized segments. The model-independent `speaker_attribution` stage performs the
+grouping and word decisions on CPU and can request these local windows for flagged
+areas. Their results are not stored as checkpoints. Punctuation
 changes displayed text while preserving turn IDs, order, times and original words.
 GigaAM's built-in punctuation runs without an additional model stage.
 Each inference identifies the model, requested/effective device and backend.

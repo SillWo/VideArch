@@ -51,6 +51,13 @@ def _turn(group, number, boundary):
     speaker = first["speaker"]
     reasons = list(dict.fromkeys(w["reason"] for w in group))
     candidates = list(dict.fromkeys(s for w in group for s in w["scores"]))
+    for word in group:
+        if (
+            word.get("refinement")
+            and word.get("speaker")
+            and word["speaker"] not in candidates
+        ):
+            candidates.append(word["speaker"])
     text = "".join(w["separator"] + w["text"] for w in group)
     words = []
     for w in group:
@@ -59,18 +66,22 @@ def _turn(group, number, boundary):
             candidates=list(w["scores"]),
             attribution={key: w[key] for key in ("reason", "overlap", "speaker")},
         )
+        if w.get("refinement"):
+            if w.get("speaker") and w["speaker"] not in item["candidates"]:
+                item["candidates"].append(w["speaker"])
+            item["refinement"] = dict(w["refinement"])
         if w["fallback"]:
             item["timing_unit"] = "segment"
         words.append(item)
-    attribution = dict(
-        status="assigned"
+    attribution = {
+        "status": "assigned"
         if speaker
         else ("ambiguous" if "ambiguous" in reasons else "unresolved"),
-        reason=reasons[0] if len(reasons) == 1 else "mixed",
-        reasons=reasons,
-        candidates=candidates,
-        overlap=any(w["overlap"] for w in group),
-    )
+        "reason": reasons[0] if len(reasons) == 1 else "mixed",
+        "reasons": reasons,
+        "candidates": candidates,
+        "overlap": any(w["overlap"] for w in group),
+    }
     if speaker is None and any(w.get("_windowed") for w in group):
         attribution["label"] = "Говорящий не определён"
     return dict(

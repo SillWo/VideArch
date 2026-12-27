@@ -1,12 +1,12 @@
 """Model-independent, deterministic word attribution on one meeting timeline."""
 
+from .candidates import index
 from .contracts import extract
 from .policy import POLICY_VERSION, validate
-from .candidates import index
-from .scoring import measure
-from .resolution import anchor, contextualize
-from .turns import make_turns
 from .relations import add_relations
+from .resolution import anchor, contextualize
+from .scoring import measure
+from .turns import make_turns
 
 
 def _diagnostics(words, count, limit):
@@ -26,20 +26,20 @@ def _diagnostics(words, count, limit):
             first = w["start"]
         last = w["end"]
         longest = max(longest, last - first)
-    return dict(
-        speaker_count=count,
-        word_count=total,
-        unassigned_words=unknown,
-        ambiguous_words=ambiguous,
-        restored_words=recovered,
-        overlap_words=sum(w["overlap"] for w in words),
-        unassigned_ratio=unknown / max(total, 1),
-        ambiguous_ratio=ambiguous / max(total, 1),
-        restored_ratio=recovered / max(total, 1),
-        max_uncovered_speech_seconds=longest,
-        speaker_limit_reached=None if limit is None else count >= limit,
-        policy_version=POLICY_VERSION,
-    )
+    return {
+        "speaker_count": count,
+        "word_count": total,
+        "unassigned_words": unknown,
+        "ambiguous_words": ambiguous,
+        "restored_words": recovered,
+        "overlap_words": sum(w["overlap"] for w in words),
+        "unassigned_ratio": unknown / max(total, 1),
+        "ambiguous_ratio": ambiguous / max(total, 1),
+        "restored_ratio": recovered / max(total, 1),
+        "max_uncovered_speech_seconds": longest,
+        "speaker_limit_reached": None if limit is None else count >= limit,
+        "policy_version": POLICY_VERSION,
+    }
 
 
 def _score_words(words, intervals, exclusive_intervals, cfg, check):
@@ -64,7 +64,9 @@ def _score_words(words, intervals, exclusive_intervals, cfg, check):
     return aliases
 
 
-def _assemble(words, cfg, count, limit, aliases, *, chain_details=None):
+def _assemble(
+    words, cfg, count, limit, aliases, *, chain_details=None, refinement_stats=None
+):
     turns = make_turns(words, cfg)
     add_relations(turns, cfg)
     if [x["word_id"] for t in turns for x in t["words"]] != [
@@ -89,7 +91,13 @@ def _assemble(words, cfg, count, limit, aliases, *, chain_details=None):
             )
         }
         d["candidates"] = list(w["scores"])
-        d["speaker_ids"] = [int(s[8:]) for s in w["scores"] if s.startswith("speaker_")]
+        if w.get("refinement"):
+            if w.get("speaker") and w["speaker"] not in d["candidates"]:
+                d["candidates"].append(w["speaker"])
+            d["refinement"] = dict(w["refinement"])
+        d["speaker_ids"] = [
+            int(s[8:]) for s in d["candidates"] if s.startswith("speaker_")
+        ]
         if "chain" in w:
             d.update(
                 chain=w["chain"],
@@ -103,14 +111,18 @@ def _assemble(words, cfg, count, limit, aliases, *, chain_details=None):
                 if detail["reason"] != "grouped":
                     d["voice_match"] = detail
         decisions.append(d)
-    speaker_channels = (
-        {
-            alias: sorted(chain for chain, value in aliases.items() if value == alias)
-            for alias in set(aliases.values())
+    if chain_details is not None:
+        actual_channels = {}
+        for word in words:
+            if word.get("speaker") and word.get("chain") is not None:
+                actual_channels.setdefault(word["speaker"], set()).add(word["chain"])
+        speaker_channels = {
+            speaker: sorted(chains)
+            for speaker, chains in sorted(actual_channels.items())
         }
-        if chain_details is not None
-        else {alias: channel for channel, alias in aliases.items()}
-    )
+        count = len({word["speaker"] for word in words if word.get("speaker")})
+    else:
+        speaker_channels = {alias: channel for channel, alias in aliases.items()}
     result = {
         "segments": turns,
         "decisions": decisions,
@@ -120,6 +132,8 @@ def _assemble(words, cfg, count, limit, aliases, *, chain_details=None):
     }
     if chain_details is not None:
         result["chain_details"] = chain_details
+    if refinement_stats is not None:
+        result["diagnostics"]["speaker_refinement"] = dict(refinement_stats)
     return result
 
 

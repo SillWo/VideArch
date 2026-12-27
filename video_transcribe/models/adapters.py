@@ -53,7 +53,9 @@ class NemotronAdapter(Adapter):
         if custom_executable is not None and not custom_executable.is_file():
             raise StageUnavailable(stage, "dependency_missing", f"Configured Nemotron executable does not exist: {custom_executable}", cpu_approval_required=False)
         from services.diarization import assign_speakers, run_diarization
-        interval_mode = options.get("output_kind") == "intervals"
+        output_kind = options.get("output_kind")
+        local_window_mode = output_kind == "voice_window"
+        interval_mode = output_kind == "intervals" or local_window_mode
         device = (options or {}).get("device", "gpu")
         if device in {"gpu", "cuda", "vulkan"}:
             from services.diarization_runtime import diarization_options, resolve_diarization_device
@@ -100,14 +102,34 @@ class NemotronAdapter(Adapter):
             model_resolver = (lambda: custom_model.resolve()) if custom_model is not None else resolve_diarization_model
             if custom_executable is not None:
                 selected = {**selected, "executable": str(custom_executable.resolve())}
-            if voice_model:
-                from video_transcribe.diarization.windows import run_windows
+            if voice_model or local_window_mode:
                 def infer(path):
                     _cancelled(cancelled)
-                    return _run_diarization_device(path, selected, model_resolver,
-                                                   cancelled=cancelled, full_attention=True)["intervals"]
+                    return _run_diarization_device(
+                        path,
+                        selected,
+                        model_resolver,
+                        cancelled=cancelled,
+                        full_attention=True,
+                    )["intervals"]
+
                 try:
-                    windows = run_windows(source, workdir, infer, cancelled=cancelled, progress=progress)
+                    if local_window_mode:
+                        from video_transcribe.diarization.local_window import run_local_window
+
+                        input_data = input_data or {}
+                        window = run_local_window(
+                            source,
+                            workdir,
+                            input_data.get("center"),
+                            input_data.get("duration"),
+                            infer,
+                            cancelled=cancelled,
+                        )
+                    else:
+                        from video_transcribe.diarization.windows import run_windows
+
+                        windows = run_windows(source, workdir, infer, cancelled=cancelled, progress=progress)
                 except InterruptedError as exc:
                     raise StageUnavailable(stage, "cancelled", str(exc), cpu_approval_required=False) from exc
                 effective = selected
@@ -124,6 +146,12 @@ class NemotronAdapter(Adapter):
                          "model_revision": MODEL_REVISION if custom_model is None else None,
                          "weights": str(custom_model) if custom_model is not None else weight,
                          "runtime_version": runtime_version}
+            if local_window_mode:
+                return {
+                    "window": window,
+                    "execution": {**execution, "full_attention": True},
+                    "schema_version": 3,
+                }
             if voice_model:
                 execution.update({"window_speaker_limit": 8, "window_seconds": 90, "full_attention": True})
                 return {"windows": windows, "execution": execution, "schema_version": 3}

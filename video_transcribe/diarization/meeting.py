@@ -8,8 +8,28 @@ from .processor import _assemble, _score_words
 from .windows import link_windows
 
 
+def _positive_overlap_conflicts(windows, mappings, *, cancelled=None):
+    conflicts = set()
+    for wi, window in enumerate(windows):
+        if cancelled is not None and cancelled():
+            raise InterruptedError("speaker attribution cancelled")
+        latest_end = {}
+        for item in sorted(window.get("ts", []), key=lambda row: row["start"]):
+            chain = mappings[wi].get(item.get("speaker"))
+            if chain is None:
+                continue
+            start, end = float(item["start"]), float(item["end"])
+            if end <= start:
+                continue
+            for other, other_end in latest_end.items():
+                if other != chain and other_end > start:
+                    conflicts.add((min(chain, other), max(chain, other)))
+            latest_end[chain] = max(latest_end.get(chain, end), end)
+    return conflicts
+
+
 def process_windowed(
-    segments, windows, *, vectorize, parts=None, policy=None, cancelled=None
+    segments, windows, *, vectorize, parts=None, policy=None, cancelled=None, rerun=None
 ):
     def check():
         if cancelled is not None and cancelled():
@@ -53,11 +73,25 @@ def process_windowed(
     }
     requested = {chain: spans[chain] for chain in sorted(first) if spans.get(chain)}
     vectors = vectorize(requested) if requested else {}
-    from .grouping import group_chains
+    from .grouping import group_chains, group_chains_with_matches
 
-    labels, details = group_chains(
-        first, seconds, vectors or {}, conflicts, cancelled=cancelled
-    )
+    hints = set()
+    if rerun is None:
+        labels, details = group_chains(
+            first, seconds, vectors or {}, conflicts, cancelled=cancelled
+        )
+    else:
+        positive_overlaps = _positive_overlap_conflicts(
+            windows, mappings, cancelled=cancelled
+        )
+        labels, details, hints = group_chains_with_matches(
+            first,
+            seconds,
+            vectors or {},
+            conflicts,
+            positive_overlaps,
+            cancelled=cancelled,
+        )
 
     chain_alias = {
         chain: f"speaker_{labels[chain]}"
@@ -113,11 +147,37 @@ def process_windowed(
             word["speaker"] = chain_alias[chain]
             word["reason"] = local["reason"]
 
-    return _assemble(
+    refinement_stats = None
+    if rerun is not None:
+        from .profiles import build_review
+        from .refinement import refine_words
+
+        bank, profile_mapping, flags = build_review(
+            words,
+            windows,
+            mappings,
+            spans,
+            vectors or {},
+            hints,
+            check=check,
+        )
+        _, refinement_stats = refine_words(
+            words,
+            flags,
+            bank,
+            profile_mapping,
+            hints,
+            rerun,
+            vectorize,
+            cancelled=cancelled,
+        )
+    result = _assemble(
         words,
         cfg,
         len(set(chain_alias.values())),
         None,
         chain_alias,
         chain_details=details,
+        refinement_stats=refinement_stats,
     )
+    return result
