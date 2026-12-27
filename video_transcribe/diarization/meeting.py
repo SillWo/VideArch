@@ -84,20 +84,10 @@ def process_windowed(
             for alias, c in table.items()
             if labels.get(c) is not None
         }
-        scores = {}
-        for alias, value in local["scores"].items():
-            global_alias = remap.get(alias)
-            if global_alias is None:
-                continue
-            if global_alias not in scores:
-                scores[global_alias] = dict(value)
-                continue
-            combined = scores[global_alias]
-            # Distinct local channels cover disjoint time, so their evidence adds cleanly.
-            combined["duration"] += value["duration"]
-            combined["fraction"] += value["fraction"]
         word.update(
-            scores=scores,
+            scores={
+                remap[a]: value for a, value in local["scores"].items() if a in remap
+            },
             margin=local["margin"],
             overlap=local["overlap"],
             overlap_pairs=[

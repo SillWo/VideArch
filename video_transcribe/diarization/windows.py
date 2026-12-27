@@ -158,19 +158,12 @@ def link_windows(windows, *, cancelled=None):
         mappings.append(mapped)
     conflicts = set()
     for wi, window in enumerate(ordered):
-        latest_end = {}
-        intervals = sorted(window.get("ts", []), key=lambda item: item["start"])
-        for item in intervals:
+        seen = set()
+        for item in window.get("ts", []):
             sid = mappings[wi].get(item["speaker"])
-            if sid is None:
-                continue
-            start, end = item["start"], item["end"]
-            if end <= start:
-                continue
-            for other, other_end in latest_end.items():
-                if other != sid and other_end > start:
-                    conflicts.add((min(sid, other), max(sid, other)))
-            latest_end[sid] = max(latest_end.get(sid, end), end)
+            if sid is not None:
+                seen.add(sid)
+        conflicts.update((a, b) for a in seen for b in seen if a < b)
     duration = max((w["h"] for w in ordered), default=0)
     frames = np.zeros(round(duration * 100), dtype=int)
     for wi, window in enumerate(ordered):
