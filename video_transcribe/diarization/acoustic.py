@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 
 
@@ -71,12 +71,21 @@ def _match(sample, sample_index, cores):
             total = total - sample["vec"]
             center = _unit(total)
         scores[candidate] = float(np.dot(sample["vec"], center))
-    if label not in scores or len(scores) < 2:
+    if label not in scores:
+        return None
+    decision = _confident_match(scores)
+    if decision is None or decision[0] == label:
+        return None
+    return decision
+
+
+def _confident_match(scores):
+    if len(scores) < 2:
         return None
     ordered = sorted(scores.items(), key=lambda item: (-item[1], str(item[0])))
     target, similarity = ordered[0]
     margin = similarity - ordered[1][1]
-    if target == label or similarity < 0.58 or margin < 0.15:
+    if similarity < 0.58 or margin < 0.15:
         return None
     return target, similarity, margin
 
@@ -107,7 +116,163 @@ def _apply_transfer(sample, decision, check):
     return changed
 
 
-def review_acoustics(words, spans, vectorize, *, check):
+def _gap_requests(words, windows, first_key, check):
+    import numpy as np
+
+    from .windows import _atgrid
+
+    requests, gaps = {}, {}
+    by_window = defaultdict(list)
+    for word in words:
+        check()
+        if (
+            word.get("speaker") is None
+            and word.get("reason") == "no_activity"
+            and word.get("window") is not None
+            and word.get("start") is not None
+            and word.get("end") is not None
+        ):
+            by_window[word["window"]].append(word)
+
+    ordered = sorted(windows, key=lambda window: float(window["l"]))
+    starts = [float(window["l"]) for window in ordered]
+    ends = [float(window["h"]) for window in ordered]
+    key = first_key
+    for win in ordered:
+        check()
+        win_id = win.get("i")
+        if win_id not in by_window:
+            continue
+        overlap_lo = bisect_right(ends, float(win["start"]))
+        overlap_hi = bisect_left(starts, float(win["end"]))
+        for other in ordered[overlap_lo:overlap_hi]:
+            check()
+            if other.get("i") == win_id:
+                continue
+            start = max(float(win["start"]), float(other["l"]))
+            end = min(float(win["end"]), float(other["h"]))
+            if end - start < 2.0:
+                continue
+            first_cs = round(start * 100)
+            last_cs = round(end * 100)
+            grid = (np.arange(first_cs, last_cs) + 0.5) / 100
+            primary = _atgrid(win.get("ts", []), grid)
+            neighbor = _atgrid(other.get("ts", []), grid)
+            valid = (primary == 0) & (neighbor > 0)
+            indices = np.flatnonzero(valid)
+            if not len(indices):
+                continue
+            channels = neighbor[indices]
+            cuts = np.flatnonzero((np.diff(indices) > 1) | (np.diff(channels) != 0)) + 1
+            runs = np.split(indices, cuts)
+
+            for run in runs:
+                check()
+                run_first, run_last = int(run[0]), int(run[-1])
+                lo = first_cs + run_first + 8
+                hi = first_cs + run_last + 1 - 8
+                if hi - lo < 200:
+                    continue
+                selected = [
+                    word
+                    for word in by_window[win_id]
+                    if lo <= (float(word["start"]) + float(word["end"])) * 50 < hi
+                ]
+                if not selected:
+                    continue
+                if len({word.get("part_id") for word in selected}) > 1:
+                    continue
+                requests[key] = [(lo, hi)]
+                gaps[key] = {
+                    "neighbor_window": other.get("i"),
+                    "start": lo,
+                    "end": hi,
+                    "words": selected,
+                }
+                key += 1
+    return requests, gaps
+
+
+def _gap_match(vector, cores, check):
+    import numpy as np
+
+    scores = {}
+    for label, (_, _, center) in cores.items():
+        check()
+        scores[label] = float(np.dot(vector, center))
+    return _confident_match(scores)
+
+
+def _recover_gaps(gaps, vectors, cores, check):
+    from .profiles import _split_intervals, _unit
+
+    suggestions = defaultdict(list)
+    for token, gap in gaps.items():
+        check()
+        rows = vectors.get(token, [])
+        pieces = _split_intervals([(int(gap["start"]), int(gap["end"]))], len(rows))
+        for vector, intervals in zip(rows, pieces):
+            check()
+            if (
+                not intervals
+                or sum(max(0.0, end - start) for start, end in intervals) < 2
+            ):
+                continue
+            unit = _unit(vector)
+            if unit.size != 256:
+                continue
+            decision = _gap_match(unit, cores, check)
+            if decision is None:
+                continue
+            target, similarity, margin = decision
+            start, end = intervals[0][0], intervals[-1][1]
+            for word in gap["words"]:
+                check()
+                midpoint = (float(word["start"]) + float(word["end"])) / 2
+                if start <= midpoint < end:
+                    suggestions[word["word_id"]].append(
+                        (
+                            word,
+                            target,
+                            similarity,
+                            margin,
+                            start,
+                            end,
+                            gap["neighbor_window"],
+                        )
+                    )
+
+    recovered = 0
+    for proposals in suggestions.values():
+        check()
+        targets = {proposal[1] for proposal in proposals}
+        if len(targets) != 1:
+            continue
+        word, target, similarity, margin, start, end, neighbor_window = max(
+            proposals, key=lambda proposal: (proposal[2], proposal[3])
+        )
+        if word.get("speaker") is not None or word.get("reason") != "no_activity":
+            continue
+        refinement = {
+            "action": "acoustic_recovery",
+            "from": None,
+            "to": target,
+            "start": start,
+            "end": end,
+            "similarity": float(similarity),
+            "margin": float(margin),
+            "neighbor_window": neighbor_window,
+        }
+        if word.get("refinement") is not None:
+            refinement["previous"] = word["refinement"]
+        word["speaker"] = target
+        word["reason"] = "voice_acoustic_recovery"
+        word["refinement"] = refinement
+        recovered += 1
+    return recovered
+
+
+def review_acoustics(words, spans, vectorize, *, check, windows=None):
     """Transfer clearly mismatched chain samples using robust acoustic cores."""
     from .profiles import _split_intervals, _unit
 
@@ -116,6 +281,8 @@ def review_acoustics(words, spans, vectorize, *, check):
         "acoustic_profiles": 0,
         "acoustic_transfers": 0,
     }
+    if windows is not None:
+        stats.update(acoustic_gap_intervals=0, acoustic_recoveries=0)
     votes = defaultdict(Counter)
     for word in words:
         check()
@@ -136,6 +303,11 @@ def review_acoustics(words, spans, vectorize, *, check):
             requests[key] = [(a, b)]
             span_for_key[key] = (chain, a, b, primary[chain])
             key += 1
+    gap_requests, gaps = ({}, {})
+    if windows is not None:
+        gap_requests, gaps = _gap_requests(words, windows, key, check)
+        stats["acoustic_gap_intervals"] = len(gap_requests)
+        requests.update(gap_requests)
     if not requests:
         return stats
 
@@ -199,6 +371,9 @@ def review_acoustics(words, spans, vectorize, *, check):
     stats["acoustic_profiles"] = len(cores)
     if len(cores) < 2:
         return stats
+
+    if gaps:
+        stats["acoustic_recoveries"] = _recover_gaps(gaps, vectors, cores, check)
 
     # Protected spans still contribute samples and profiles; they only block edits.
     for sample_index, sample in enumerate(samples):

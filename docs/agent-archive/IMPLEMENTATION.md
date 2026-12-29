@@ -115,9 +115,13 @@ diarized segments. The model-independent `speaker_attribution` stage performs th
 grouping and word decisions on CPU and can request these local windows for flagged
 areas. Their results are not stored as checkpoints. After local review, the
 windowed path requests separate WeSpeaker embeddings for continuous solo speech
-and checks assigned words against meeting-local profiles. It preserves unknown
-speakers, mixed spans and confirmed local transfers. Only the decision evidence
-and counts persist. See [the acoustic review rules](DIARIZATION.md).
+and checks assigned words against meeting-local profiles. The transfer pass
+protects mixed spans and confirmed local transfers. A separate recovery step
+can fill an unassigned `no_activity` word when another window identifies solo
+speech and the audio matches a meeting profile. The neighbor supplies the time
+interval. Its speaker label does not determine the result. Unresolved overlaps
+and other unknown words remain unchanged. Only the decision evidence and counts
+persist. See [the acoustic review rules](DIARIZATION.md).
 Punctuation changes displayed text while preserving turn IDs, order, times and
 original words.
 GigaAM's built-in punctuation runs without an additional model stage.

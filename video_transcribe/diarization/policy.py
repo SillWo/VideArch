@@ -2,7 +2,7 @@
 
 import math
 
-POLICY_VERSION = "speaker-attribution-7"
+POLICY_VERSION = "speaker-attribution-8"
 DEFAULTS = {
     "min_coverage": 0.55,
     "min_duration": 0.12,
