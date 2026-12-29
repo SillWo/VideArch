@@ -171,6 +171,9 @@ def process_windowed(
             vectorize,
             cancelled=cancelled,
         )
+        from .acoustic import review_acoustics
+
+        refinement_stats.update(review_acoustics(words, spans, vectorize, check=check))
     result = _assemble(
         words,
         cfg,

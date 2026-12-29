@@ -113,8 +113,13 @@ one center and a 16- or 30-second duration and returns one temporary, full-atten
 Nemotron window with absolute meeting times. The compatibility API also supports
 diarized segments. The model-independent `speaker_attribution` stage performs the
 grouping and word decisions on CPU and can request these local windows for flagged
-areas. Their results are not stored as checkpoints. Punctuation
-changes displayed text while preserving turn IDs, order, times and original words.
+areas. Their results are not stored as checkpoints. After local review, the
+windowed path requests separate WeSpeaker embeddings for continuous solo speech
+and checks assigned words against meeting-local profiles. It preserves unknown
+speakers, mixed spans and confirmed local transfers. Only the decision evidence
+and counts persist. See [the acoustic review rules](DIARIZATION.md).
+Punctuation changes displayed text while preserving turn IDs, order, times and
+original words.
 GigaAM's built-in punctuation runs without an additional model stage.
 Each inference identifies the model, requested/effective device and backend.
 
